@@ -270,9 +270,22 @@ pub async fn start_ssh_server_with_state(
         let listener = UnixListener::bind(&path).map_err(|e| e.to_string())?;
         (Listener::Unix(listener, path.clone()), options.addr.clone())
     } else {
-        let listener = TcpListener::bind(&options.addr)
-            .await
-            .map_err(|e| e.to_string())?;
+        // Go accepts ":45876" (all interfaces); Rust's resolver does not
+        // accept an empty host, so normalize it to the dual-stack wildcard.
+        let bind_addr = match options.addr.strip_prefix(':') {
+            Some(port) => format!("[::]:{port}"),
+            None => options.addr.clone(),
+        };
+        let listener = match TcpListener::bind(&bind_addr).await {
+            Ok(listener) => listener,
+            Err(_) if bind_addr.starts_with("[::]:") => {
+                let port = bind_addr.rsplit(':').next().unwrap_or_default();
+                TcpListener::bind(format!("0.0.0.0:{port}"))
+                    .await
+                    .map_err(|e| e.to_string())?
+            }
+            Err(e) => return Err(e.to_string()),
+        };
         let addr = listener
             .local_addr()
             .map(|a| a.to_string())
