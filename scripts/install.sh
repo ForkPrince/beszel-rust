@@ -12,7 +12,7 @@
 #   /opt/beszel-agent/env            KEY/TOKEN/HUB_URL/PORT (mode 640)
 #   /var/lib/beszel-agent            data directory (fingerprint, state)
 #
-# The Rust agent does not self-update, so --auto-update installs a
+# --auto-update installs a
 # daily timer/cron job that re-runs this script, which preserves the
 # existing configuration.
 set -eu
@@ -374,7 +374,7 @@ Wants=beszel-agent.service
 
 [Service]
 Type=oneshot
-ExecStart=/bin/sh -c 'curl -fsSL $SCRIPT_URL | sh -s -- --auto-update false'
+ExecStart=$BIN_PATH update
 EOF
     cat >"$SYSTEMD_DIR/beszel-agent-update.timer" <<EOF
 [Unit]
@@ -398,7 +398,7 @@ EOF
     mkdir -p "$(dirname "$cron_file")"
     cat >"$cron_file" <<EOF
 #!/bin/sh
-curl -fsSL $SCRIPT_URL | sh -s -- --auto-update false >/dev/null 2>&1
+$BIN_PATH update >/dev/null 2>&1
 EOF
     chmod 755 "$cron_file"
   fi

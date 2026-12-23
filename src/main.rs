@@ -234,10 +234,20 @@ fn main() {
             std::process::exit(handle_fingerprint(command));
         }
         Some(("update", _)) => {
-            eprintln!(
-                "Self-update is not supported in this build of beszel-agent ({VERSION})."
+            let use_mirror = matches.get_flag("china-mirrors");
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("tokio runtime");
+            std::process::exit(
+                match runtime.block_on(beszel_agent::update::update(use_mirror)) {
+                    Ok(_) => 0,
+                    Err(err) => {
+                        eprintln!("Update failed: {err}");
+                        1
+                    }
+                },
             );
-            std::process::exit(1);
         }
         _ => {}
     }

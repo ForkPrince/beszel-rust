@@ -17,7 +17,8 @@ curl -fsSL https://raw.githubusercontent.com/ForkPrince/beszel-rust/main/scripts
 ```
 
 Add `-t "$TOKEN" -url http://hub.example.com:8090` for WebSocket setups,
-`--auto-update true` for daily updates, or `-u` to uninstall. Re-running
+`--auto-update true` for daily updates, or `-u` to uninstall. `beszel-agent update`
+self-updates from the rolling `latest` release (checksum-verified). Re-running
 the script updates the binary and preserves the existing configuration in
 `/opt/beszel-agent/env`.
 
@@ -103,8 +104,6 @@ precedence over the unprefixed ones.
 - Hubs older than 0.12 expect the legacy JSON one-shot payload. This build
   logs a warning and sends CBOR instead.
 - `BESZEL_AGENT_ALL_PROXY` and `ALL_PROXY` dialing is not implemented.
-- The `update` subcommand does not update itself. It reports that updates are
-  managed externally.
 
 ## License
 

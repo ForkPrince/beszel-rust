@@ -12,6 +12,7 @@ pub mod fingerprint;
 pub mod health;
 pub mod monitoring;
 pub mod protocol;
+pub mod update;
 pub mod wire;
 
 pub const VERSION: &str = "0.21.2";
