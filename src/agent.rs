@@ -15,12 +15,11 @@ use crate::monitoring::storage::{btrfs_mount_id, StoragePoolManager};
 use crate::monitoring::systemd::SystemdManager;
 use crate::monitoring::{system, NameFilter};
 use crate::wire::{
-    CombinedData, DataRequestOptions, Details, FsStats, Info, MonitorResult,
-    MonitorSyncRequest, PackageUpdates, ResponsePayload, Stats, ACTION_CHECK_FINGERPRINT,
-    ACTION_GET_CONTAINER_INFO, ACTION_GET_CONTAINER_LOGS, ACTION_GET_DATA,
-    ACTION_GET_PACKAGE_UPDATES, ACTION_GET_SMART_DATA, ACTION_GET_SYSTEMD_INFO,
-    ACTION_GET_SYSTEMD_LOGS, ACTION_GET_ZFS_DATA, ACTION_SYNC_NETWORK_MONITORS,
-    CACHE_TIME_DEFAULT,
+    CombinedData, DataRequestOptions, Details, FsStats, Info, MonitorResult, MonitorSyncRequest,
+    PackageUpdates, ResponsePayload, Stats, ACTION_CHECK_FINGERPRINT, ACTION_GET_CONTAINER_INFO,
+    ACTION_GET_CONTAINER_LOGS, ACTION_GET_DATA, ACTION_GET_PACKAGE_UPDATES, ACTION_GET_SMART_DATA,
+    ACTION_GET_SYSTEMD_INFO, ACTION_GET_SYSTEMD_LOGS, ACTION_GET_ZFS_DATA,
+    ACTION_SYNC_NETWORK_MONITORS, CACHE_TIME_DEFAULT,
 };
 use crate::VERSION;
 use ciborium::Value;
@@ -37,6 +36,9 @@ const SYSTEMD_REFRESH_INTERVAL: Duration = Duration::from_secs(10 * 60);
 struct CacheEntry {
     data: CombinedData,
     last_update: Instant,
+    /// Pre-encoded CBOR of `data` per connection type, so cached
+    /// GetData responses skip clone + Value build + encode.
+    encoded: HashMap<u8, Vec<u8>>,
 }
 
 struct AgentInner {
@@ -67,7 +69,7 @@ pub struct Agent {
     pub monitor_manager: Arc<MonitorManager>,
     /// SSH listen address, used to report the port during universal-token setup.
     pub server_addr: std::sync::Mutex<String>,
-    inner: Mutex<AgentInner>,
+    inner: Arc<Mutex<AgentInner>>,
     last_hub_request_ns: AtomicI64,
 }
 
@@ -80,28 +82,21 @@ impl Agent {
                 .unwrap_or_default(),
         };
 
-        let force_use_cgroup = get_env("USE_CGROUP")
-            .map(|v| v == "true")
-            .unwrap_or(false);
+        let force_use_cgroup = get_env("USE_CGROUP").map(|v| v == "true").unwrap_or(false);
         let mem_calc = get_env("MEM_CALC").unwrap_or_default();
 
-        let mut docker = DockerManager::new();
+        let docker = DockerManager::new();
         let mut details = system::collect_details(force_use_cgroup);
         let hostname = details.hostname.clone();
 
-        // Docker's /info may override the OS/kernel/CPU/memory reported by the host.
-        let (podman, host_os, host_kernel, host_ncpu, host_memtotal) =
-            docker.refresh_host().await;
-        details.podman = podman;
-        if !host_os.is_empty() {
-            details.os_name = host_os;
-        }
-        if !host_kernel.is_empty() {
-            details.kernel = host_kernel;
-        }
-        if host_ncpu > 0 {
-            details.threads = host_ncpu;
-        }
+        // Docker's /info may override the OS/kernel/CPU/memory reported by
+        // the host, and systemd probing shells out to systemctl/journalctl.
+        // Both used to be awaited here, delaying the SSH listener by
+        // hundreds of milliseconds (seconds when a probe times out). They
+        // now run in background tasks spawned below and merge their
+        // results into `inner` when ready, marking details dirty so the
+        // hub receives the updated payload on the next default-interval
+        // response.
         if let Some(count) = crate::monitoring::cpu::container_cpu_count(force_use_cgroup) {
             if count > 0 {
                 details.threads = count as i64;
@@ -109,9 +104,6 @@ impl Agent {
         }
         if details.threads > 0 && details.threads < details.cores {
             details.cores = details.threads;
-        }
-        if host_memtotal > 0 && details.memory_total == 0 {
-            details.memory_total = host_memtotal;
         }
 
         let mut info = system::base_info(VERSION);
@@ -123,10 +115,6 @@ impl Agent {
         info.os = details.os;
         info.podman = details.podman;
 
-        let systemd = SystemdManager::new().await;
-        if let Some(manager) = &systemd {
-            info.systemd_logs = manager.logs_enabled;
-        }
         let smart = Some(SmartManager::default());
         let packages = PackageUpdatesManager::new(&resolved_dir);
 
@@ -141,7 +129,7 @@ impl Agent {
             network: NetworkCollector::new(),
             sensors: SensorCollector::new(),
             docker,
-            systemd,
+            systemd: None,
             smart,
             storage: StoragePoolManager::new(),
             packages,
@@ -162,6 +150,57 @@ impl Agent {
             &inner.details.cpu_model,
         );
 
+        let inner = Arc::new(Mutex::new(inner));
+        if tokio::runtime::Handle::try_current().is_ok() {
+            // Background systemd probe (systemctl/journalctl + initial
+            // service collect); installed into `inner` when ready.
+            let inner_systemd = inner.clone();
+            tokio::spawn(async move {
+                if let Some(manager) = SystemdManager::new().await {
+                    let mut inner = inner_systemd.lock().await;
+                    inner.info.systemd_logs = manager.logs_enabled;
+                    inner.systemd = Some(manager);
+                    inner.last_systemd_refresh = Instant::now();
+                }
+            });
+            // Background Docker /info host refresh.
+            let inner_docker = inner.clone();
+            tokio::spawn(async move {
+                let mut probe = DockerManager::new();
+                let (podman, host_os, host_kernel, host_ncpu, host_memtotal) =
+                    probe.refresh_host().await;
+                if !podman
+                    && host_os.is_empty()
+                    && host_kernel.is_empty()
+                    && host_ncpu == 0
+                    && host_memtotal == 0
+                {
+                    return;
+                }
+                let mut inner = inner_docker.lock().await;
+                inner.docker.mark_podman(podman);
+                inner.details.podman = podman;
+                if !host_os.is_empty() {
+                    inner.details.os_name = host_os;
+                }
+                if !host_kernel.is_empty() {
+                    inner.details.kernel = host_kernel.clone();
+                    inner.info.kernel_version = host_kernel;
+                }
+                if host_ncpu > 0 {
+                    inner.details.threads = host_ncpu;
+                    if inner.details.threads < inner.details.cores {
+                        inner.details.cores = inner.details.threads;
+                    }
+                }
+                if host_memtotal > 0 && inner.details.memory_total == 0 {
+                    inner.details.memory_total = host_memtotal;
+                }
+                inner.info.podman = podman;
+                inner.details_dirty = true;
+            });
+        }
+
         Self {
             data_dir: resolved_dir,
             keys,
@@ -170,7 +209,7 @@ impl Agent {
             hostname,
             monitor_manager: Arc::new(MonitorManager::new()),
             server_addr: std::sync::Mutex::new(String::new()),
-            inner: Mutex::new(inner),
+            inner,
             last_hub_request_ns: AtomicI64::new(0),
         }
     }
@@ -220,9 +259,8 @@ impl Agent {
             ACTION_GET_DATA => {
                 let options = DataRequestOptions::from_value(data);
                 self.mark_hub_request();
-                let mut result = self.gather_stats(options).await;
-                result.info.connection_type = connection_type;
-                Ok(ResponsePayload::SystemData(result))
+                let bytes = self.gather_stats(options, connection_type).await;
+                Ok(ResponsePayload::EncodedSystemData(bytes))
             }
             ACTION_CHECK_FINGERPRINT => Err("unsupported action".to_string()),
             ACTION_GET_CONTAINER_LOGS => {
@@ -267,8 +305,7 @@ impl Agent {
                 let Some(manager) = inner.systemd.as_ref() else {
                     return Err("unsupported operation".to_string());
                 };
-                let service_name =
-                    crate::wire::request_service_name(data).unwrap_or_default();
+                let service_name = crate::wire::request_service_name(data).unwrap_or_default();
                 if service_name.is_empty() {
                     return Err("service name is required".to_string());
                 }
@@ -280,8 +317,7 @@ impl Agent {
                 let Some(manager) = inner.systemd.as_ref() else {
                     return Err("unsupported operation".to_string());
                 };
-                let service_name =
-                    crate::wire::request_service_name(data).unwrap_or_default();
+                let service_name = crate::wire::request_service_name(data).unwrap_or_default();
                 if service_name.is_empty() {
                     return Err("service name is required".to_string());
                 }
@@ -317,15 +353,23 @@ impl Agent {
         inner.details.hostname.clone()
     }
 
-    async fn gather_stats(&self, options: DataRequestOptions) -> CombinedData {
+    async fn gather_stats(&self, options: DataRequestOptions, connection_type: u8) -> Vec<u8> {
         let mut inner = self.inner.lock().await;
         let cache_time_ms = options.cache_time_ms;
 
-        if let Some(entry) = inner.cache.get(&cache_time_ms) {
-            let fresh = entry.last_update.elapsed() < Duration::from_millis(cache_time_ms as u64 / 2);
+        if let Some(entry) = inner.cache.get_mut(&cache_time_ms) {
+            let fresh =
+                entry.last_update.elapsed() < Duration::from_millis(cache_time_ms as u64 / 2);
             if fresh {
                 log::debug!("Cached data: cacheTimeMs={cache_time_ms}");
-                return entry.data.clone();
+                if let Some(bytes) = entry.encoded.get(&connection_type) {
+                    return bytes.clone();
+                }
+                let mut data = entry.data.clone();
+                data.info.connection_type = connection_type;
+                let bytes = crate::wire::encode_value(&data.to_value()).unwrap_or_default();
+                entry.encoded.insert(connection_type, bytes.clone());
+                return bytes;
             }
         }
 
@@ -343,21 +387,16 @@ impl Agent {
         data.stats.battery = sensor_result.battery;
         data.stats.batteries = sensor_result.batteries.clone();
 
-        let cpu_metrics = inner.cpu.collect(cache_time_ms);
+        let (cpu_metrics, cpu_cores_usage) = inner.cpu.collect_with_cores(cache_time_ms);
         data.stats.cpu = round_two(cpu_metrics.total);
         data.stats.cpu_breakdown = CpuCollector::cpu_breakdown(&cpu_metrics);
         if !cpu_metrics.from_cgroup {
-            data.stats.cpu_cores_usage = inner.cpu.per_core_usage(cache_time_ms);
+            data.stats.cpu_cores_usage = cpu_cores_usage;
         }
         data.stats.load_avg = read_load_avg();
 
         if let Some(memory) = inner.people.collect() {
-            data.stats.mem_bytes = [
-                memory.total,
-                memory.used,
-                memory.cache_buff,
-                memory.arc,
-            ];
+            data.stats.mem_bytes = [memory.total, memory.used, memory.cache_buff, memory.arc];
             data.stats.mem = bytes_to_gigabytes(memory.total);
             data.stats.mem_used = bytes_to_gigabytes(memory.used);
             data.stats.mem_buff_cache = bytes_to_gigabytes(memory.cache_buff);
@@ -413,8 +452,7 @@ impl Agent {
                 .systemd
                 .as_ref()
                 .map(|m| {
-                    !m.fresh()
-                        && inner.last_systemd_refresh.elapsed() >= SYSTEMD_REFRESH_INTERVAL
+                    !m.fresh() && inner.last_systemd_refresh.elapsed() >= SYSTEMD_REFRESH_INTERVAL
                 })
                 .unwrap_or(false);
             if should_collect {
@@ -478,25 +516,31 @@ impl Agent {
             }
         }
 
+        data.info.connection_type = connection_type;
+
         // Refresh dynamic info fields that are retained across responses.
         inner.info = data.info.clone();
 
+        let should_attach =
+            cache_time_ms == CACHE_TIME_DEFAULT && (options.include_details || inner.details_dirty);
+        // Encode the no-details form for the cache; details are only
+        // attached to this one response (matching the Go agent).
+        let cached_bytes = crate::wire::encode_value(&data.to_value()).unwrap_or_default();
         inner.cache.insert(
             cache_time_ms,
             CacheEntry {
                 data: data.clone(),
                 last_update: Instant::now(),
+                encoded: HashMap::from([(connection_type, cached_bytes.clone())]),
             },
         );
-
-        let should_attach = cache_time_ms == CACHE_TIME_DEFAULT
-            && (options.include_details || inner.details_dirty);
         if should_attach {
             data.details = Some(inner.details.clone());
             inner.details_dirty = false;
+            return crate::wire::encode_value(&data.to_value()).unwrap_or_default();
         }
 
-        data
+        cached_bytes
     }
 
     pub fn stop(&self) {

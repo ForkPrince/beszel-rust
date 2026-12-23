@@ -22,14 +22,23 @@ pub const CONNECTION_TYPE_SSH: u8 = 1;
 pub const CONNECTION_TYPE_WEBSOCKET: u8 = 2;
 
 fn map(pairs: Vec<(i64, Value)>) -> Value {
-    Value::Map(pairs.into_iter().map(|(k, v)| (Value::Integer(k.into()), v)).collect())
+    Value::Map(
+        pairs
+            .into_iter()
+            .map(|(k, v)| (Value::Integer(k.into()), v))
+            .collect(),
+    )
 }
 
 fn int(v: i128) -> Value {
     if let Ok(i) = i64::try_from(v) {
         Value::Integer(i.into())
     } else {
-        Value::Integer(i128::clamp(v, i64::MIN as i128, i64::MAX as i128).try_into().unwrap())
+        Value::Integer(
+            i128::clamp(v, i64::MIN as i128, i64::MAX as i128)
+                .try_into()
+                .unwrap(),
+        )
     }
 }
 
@@ -283,10 +292,7 @@ pub struct FsStats {
 
 impl FsStats {
     pub fn to_value(&self) -> Value {
-        let mut pairs = vec![
-            (0, float(self.disk_total)),
-            (1, float(self.disk_used)),
-        ];
+        let mut pairs = vec![(0, float(self.disk_total)), (1, float(self.disk_used))];
         push_uint(&mut pairs, 9, self.total_read);
         push_uint(&mut pairs, 10, self.total_write);
         push_uint(&mut pairs, 6, self.disk_read_bytes);
@@ -471,14 +477,14 @@ impl Stats {
                 arr(vec![uint(self.bandwidth[0]), uint(self.bandwidth[1])]),
             ));
         }
-        p.push((
-            28,
-            arr(self.load_avg.iter().map(|v| float(*v)).collect()),
-        ));
+        p.push((28, arr(self.load_avg.iter().map(|v| float(*v)).collect())));
         if self.battery != [0, 0] {
             p.push((
                 29,
-                arr(vec![int(self.battery[0] as i128), int(self.battery[1] as i128)]),
+                arr(vec![
+                    int(self.battery[0] as i128),
+                    int(self.battery[1] as i128),
+                ]),
             ));
         }
         if !self.network_interfaces.is_empty() {
@@ -490,9 +496,7 @@ impl Stats {
                         .map(|(k, v)| {
                             (
                                 text(k),
-                                arr(vec![
-                                    uint(v[0]), uint(v[1]), uint(v[2]), uint(v[3]),
-                                ]),
+                                arr(vec![uint(v[0]), uint(v[1]), uint(v[2]), uint(v[3])]),
                             )
                         })
                         .collect(),
@@ -500,10 +504,7 @@ impl Stats {
             ));
         }
         if self.disk_io != [0, 0] {
-            p.push((
-                32,
-                arr(vec![uint(self.disk_io[0]), uint(self.disk_io[1])]),
-            ));
+            p.push((32, arr(vec![uint(self.disk_io[0]), uint(self.disk_io[1])])));
         }
         if !self.cpu_breakdown.is_empty() {
             p.push((
@@ -576,16 +577,10 @@ impl Stats {
             ));
         }
         if self.mem_bytes != [0, 0, 0, 0] {
-            p.push((
-                41,
-                arr(self.mem_bytes.iter().map(|v| uint(*v)).collect()),
-            ));
+            p.push((41, arr(self.mem_bytes.iter().map(|v| uint(*v)).collect())));
         }
         if self.swap_bytes != [0, 0] {
-            p.push((
-                42,
-                arr(self.swap_bytes.iter().map(|v| uint(*v)).collect()),
-            ));
+            p.push((42, arr(self.swap_bytes.iter().map(|v| uint(*v)).collect())));
         }
         map(p)
     }
@@ -622,35 +617,24 @@ pub struct Info {
 
 impl Info {
     pub fn to_value(&self) -> Value {
-        let mut p: Vec<(i64, Value)> = Vec::new();
-        push_text(&mut p, 0, &self.hostname);
-        push_text(&mut p, 1, &self.kernel_version);
-        if self.cores != 0 {
-            p.push((2, int(self.cores as i128)));
-        }
+        // Keys 0,1,2,4,11,14 (hostname, kernel, cores, cpu model,
+        // podman, os) are deprecated in Info and moved to Details; the
+        // Go agent leaves them empty, so they are not encoded here
+        // either. Encoding them added ~100 bytes to every response.
+        let mut p: Vec<(i64, Value)> = Vec::with_capacity(16);
         if self.threads != 0 {
             p.push((3, int(self.threads as i128)));
         }
-        push_text(&mut p, 4, &self.cpu_model);
         p.push((5, uint(self.uptime)));
         p.push((6, float(self.cpu)));
         p.push((7, float(self.mem_pct)));
         p.push((8, float(self.disk_pct)));
         push_float(&mut p, 9, self.bandwidth);
         p.push((10, text(&self.agent_version)));
-        if self.podman {
-            p.push((11, boolv(true)));
-        }
         push_float(&mut p, 12, self.gpu_pct);
         push_float(&mut p, 13, self.dashboard_temp);
-        if self.os != 0 {
-            p.push((14, int(self.os as i128)));
-        }
         p.push((18, uint(self.bandwidth_bytes)));
-        p.push((
-            19,
-            arr(self.load_avg.iter().map(|v| float(*v)).collect()),
-        ));
+        p.push((19, arr(self.load_avg.iter().map(|v| float(*v)).collect())));
         if self.connection_type != 0 {
             p.push((20, int(self.connection_type as i128)));
         }
@@ -668,17 +652,16 @@ impl Info {
         if !self.services.is_empty() {
             p.push((
                 22,
-                arr(self
-                    .services
-                    .iter()
-                    .map(|v| uint(*v as u64))
-                    .collect()),
+                arr(self.services.iter().map(|v| uint(*v as u64)).collect()),
             ));
         }
         if self.battery != [0, 0] {
             p.push((
                 23,
-                arr(vec![int(self.battery[0] as i128), int(self.battery[1] as i128)]),
+                arr(vec![
+                    int(self.battery[0] as i128),
+                    int(self.battery[1] as i128),
+                ]),
             ));
         }
         push_text(&mut p, 24, &self.root_disk_name);
@@ -1045,21 +1028,13 @@ impl CombinedData {
             (1, self.info.to_value()),
             (
                 2,
-                arr(self
-                    .containers
-                    .iter()
-                    .map(|c| c.to_value())
-                    .collect()),
+                arr(self.containers.iter().map(|c| c.to_value()).collect()),
             ),
         ];
         if !self.systemd_services.is_empty() {
             p.push((
                 3,
-                arr(self
-                    .systemd_services
-                    .iter()
-                    .map(|s| s.to_value())
-                    .collect()),
+                arr(self.systemd_services.iter().map(|s| s.to_value()).collect()),
             ));
         }
         if let Some(details) = &self.details {
@@ -1089,6 +1064,9 @@ impl CombinedData {
 #[derive(Clone, Debug)]
 pub enum ResponsePayload {
     SystemData(CombinedData),
+    /// Pre-encoded CBOR CombinedData, served from the stats cache so
+    /// repeated GetData requests skip the Value tree build + encode.
+    EncodedSystemData(Vec<u8>),
     Fingerprint(FingerprintResponse),
     Text(String),
     SmartData {
@@ -1133,16 +1111,17 @@ impl AgentResponse {
         } else {
             match &self.payload {
                 ResponsePayload::SystemData(data) => p.push((1, data.to_value())),
+                // Encoded payloads are spliced in by encode(); to_value
+                // is only a fallback and decodes the bytes back.
+                ResponsePayload::EncodedSystemData(bytes) => {
+                    p.push((1, decode_value(bytes).unwrap_or(Value::Null)))
+                }
                 ResponsePayload::Fingerprint(fp) => p.push((2, fp.to_value())),
                 ResponsePayload::Text(s) => p.push((4, text(s))),
                 ResponsePayload::SmartData { data, complete } => {
                     p.push((
                         5,
-                        Value::Map(
-                            data.iter()
-                                .map(|(k, v)| (text(k), v.to_value()))
-                                .collect(),
-                        ),
+                        Value::Map(data.iter().map(|(k, v)| (text(k), v.to_value())).collect()),
                     ));
                     if *complete {
                         p.push((8, boolv(true)));
@@ -1153,6 +1132,49 @@ impl AgentResponse {
             }
         }
         map(p)
+    }
+
+    /// Encode the response, splicing pre-encoded system data in
+    /// without decoding/re-encoding it.
+    pub fn encode(&self) -> Result<Vec<u8>, String> {
+        if self.error.is_none() {
+            if let ResponsePayload::EncodedSystemData(bytes) = &self.payload {
+                let mut out = Vec::with_capacity(bytes.len() + 8);
+                match self.id {
+                    Some(id) => {
+                        out.push(0xa2); // map(2)
+                        out.push(0x00);
+                        encode_uint(&mut out, id as u64);
+                        out.push(0x01);
+                    }
+                    None => {
+                        out.push(0xa1); // map(1)
+                        out.push(0x01);
+                    }
+                }
+                out.extend_from_slice(bytes);
+                return Ok(out);
+            }
+        }
+        encode_value(&self.to_value())
+    }
+}
+
+fn encode_uint(out: &mut Vec<u8>, v: u64) {
+    if v < 24 {
+        out.push(v as u8);
+    } else if v <= u8::MAX as u64 {
+        out.push(0x18);
+        out.push(v as u8);
+    } else if v <= u16::MAX as u64 {
+        out.push(0x19);
+        out.extend_from_slice(&(v as u16).to_be_bytes());
+    } else if v <= u32::MAX as u64 {
+        out.push(0x1a);
+        out.extend_from_slice(&(v as u32).to_be_bytes());
+    } else {
+        out.push(0x1b);
+        out.extend_from_slice(&v.to_be_bytes());
     }
 }
 
@@ -1258,6 +1280,28 @@ mod tests {
         assert_eq!(get_u64(&value, 0), Some(1));
         let nested = map_get(&value, 2).unwrap();
         assert_eq!(get_text(nested, 0).as_deref(), Some("abc"));
+    }
+
+    #[test]
+    fn encoded_system_data_splices_identically() {
+        let data = CombinedData {
+            info: Info {
+                agent_version: "0.21.2".into(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let bytes = encode_value(&data.to_value()).unwrap();
+        for id in [None, Some(1), Some(300), Some(70000)] {
+            let plain = AgentResponse::from_payload(ResponsePayload::SystemData(data.clone()), id)
+                .encode()
+                .unwrap();
+            let spliced =
+                AgentResponse::from_payload(ResponsePayload::EncodedSystemData(bytes.clone()), id)
+                    .encode()
+                    .unwrap();
+            assert_eq!(plain, spliced, "id {id:?}");
+        }
     }
 
     #[test]

@@ -10,8 +10,8 @@ use crate::config::{get_env, get_hub_headers, get_token};
 use crate::health;
 use crate::wire::{
     self, AgentResponse, FingerprintRequest, FingerprintResponse, HubRequest, ResponsePayload,
-    ACTION_CHECK_FINGERPRINT, ACTION_GET_DATA, CONNECTION_TYPE_SSH, CONNECTION_TYPE_WEBSOCKET,
-    CACHE_TIME_DEFAULT,
+    ACTION_CHECK_FINGERPRINT, ACTION_GET_DATA, CACHE_TIME_DEFAULT, CONNECTION_TYPE_SSH,
+    CONNECTION_TYPE_WEBSOCKET,
 };
 use crate::{MIN_VERSION_AGENT_RESPONSE, MIN_VERSION_CBOR, VERSION};
 use ciborium::Value;
@@ -112,7 +112,8 @@ pub fn verify_signature(keys: &[PublicKey], token: &str, signature: &[u8]) -> bo
 /// User-Agent header value. Alternates between a Windows and a macOS Chrome
 /// identification, like the Go agent, to avoid anti-bot blocking.
 pub fn user_agent() -> String {
-    const BASE: &str = "Mozilla/5.0 (%s) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36";
+    const BASE: &str =
+        "Mozilla/5.0 (%s) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36";
     let platform = if unix_nanos() % 2 == 0 {
         "Windows NT 11.0; Win64; x64"
     } else {
@@ -365,9 +366,7 @@ fn generate_host_key() -> Result<PrivateKey, String> {
 }
 
 /// Generate an SSH private key using the OS random source.
-fn random_private_key(
-    algorithm: russh::keys::ssh_key::Algorithm,
-) -> Result<PrivateKey, String> {
+fn random_private_key(algorithm: russh::keys::ssh_key::Algorithm) -> Result<PrivateKey, String> {
     use russh::keys::ssh_key::rand_core::{TryCryptoRng, TryRng, UnwrapErr};
 
     struct OsRng;
@@ -585,12 +584,8 @@ async fn handle_ssh_session(
     write_response(&write_half, &response).await;
 }
 
-async fn write_response(
-    write_half: &russh::ChannelWriteHalf<Msg>,
-    response: &AgentResponse,
-) {
-    let value = response.to_value();
-    if let Ok(bytes) = wire::encode_value(&value) {
+async fn write_response(write_half: &russh::ChannelWriteHalf<Msg>, response: &AgentResponse) {
+    if let Ok(bytes) = response.encode() {
         let _ = write_half.data_bytes(bytes).await;
     }
     let _ = write_half.exit_status(0).await;
@@ -614,13 +609,14 @@ async fn write_legacy_stats(
 
     let value = match payload {
         Ok(ResponsePayload::SystemData(data)) => data.to_value(),
+        Ok(ResponsePayload::EncodedSystemData(bytes)) => {
+            wire::decode_value(&bytes).unwrap_or(Value::Null)
+        }
         Ok(other) => direct_payload_value(other),
         Err(err) => AgentResponse::from_error(err, None).to_value(),
     };
 
-    let use_cbor = hub_version
-        .map(|v| v >= MIN_VERSION_CBOR)
-        .unwrap_or(false);
+    let use_cbor = hub_version.map(|v| v >= MIN_VERSION_CBOR).unwrap_or(false);
     if !use_cbor {
         // JSON is only needed by hubs older than 0.12. Encoding CBOR keeps the
         // session parseable for 0.12 and newer hubs.
@@ -782,12 +778,7 @@ pub async fn run_websocket(
 
     let (mut ws, _response) = tokio::time::timeout(
         Duration::from_secs(30),
-        tokio_tungstenite::connect_async_tls_with_config(
-            request,
-            None,
-            false,
-            Some(connector),
-        ),
+        tokio_tungstenite::connect_async_tls_with_config(request, None, false, Some(connector)),
     )
     .await
     .map_err(|_| "connection timed out".to_string())?
@@ -815,9 +806,15 @@ pub async fn run_websocket(
 
         match message {
             Ok(Message::Binary(data)) => {
-                if let Err(err) =
-                    handle_ws_message(&agent, &config.token, &mut ws, &data, &mut verified, &events)
-                        .await
+                if let Err(err) = handle_ws_message(
+                    &agent,
+                    &config.token,
+                    &mut ws,
+                    &data,
+                    &mut verified,
+                    &events,
+                )
+                .await
                 {
                     log::error!("Error handling message: {err}");
                 }
@@ -895,11 +892,13 @@ async fn send_ws_payload<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    let value = match id {
-        Some(id) => AgentResponse::from_payload(payload, Some(id)).to_value(),
-        None => direct_payload_value(payload),
+    let bytes = match id {
+        Some(id) => AgentResponse::from_payload(payload, Some(id)).encode()?,
+        None => match payload {
+            ResponsePayload::EncodedSystemData(bytes) => bytes,
+            other => wire::encode_value(&direct_payload_value(other))?,
+        },
     };
-    let bytes = wire::encode_value(&value)?;
     ws.send(Message::Binary(bytes.into()))
         .await
         .map_err(|e| e.to_string())
@@ -909,6 +908,9 @@ where
 fn direct_payload_value(payload: ResponsePayload) -> Value {
     match payload {
         ResponsePayload::SystemData(data) => data.to_value(),
+        ResponsePayload::EncodedSystemData(bytes) => {
+            wire::decode_value(&bytes).unwrap_or(Value::Null)
+        }
         ResponsePayload::Fingerprint(fp) => fp.to_value(),
         ResponsePayload::Text(text) => Value::Text(text),
         ResponsePayload::SmartData { data, complete } => {
@@ -954,9 +956,7 @@ pub async fn run_connection_manager(
     agent: Arc<Agent>,
     options: ServerOptions,
 ) -> Result<(), String> {
-    let disable_ssh = get_env("DISABLE_SSH")
-        .map(|v| v == "true")
-        .unwrap_or(false);
+    let disable_ssh = get_env("DISABLE_SSH").map(|v| v == "true").unwrap_or(false);
 
     let ws_config = match build_websocket_config() {
         Ok(config) => Some(config),
@@ -964,13 +964,17 @@ pub async fn run_connection_manager(
             if disable_ssh {
                 log::warn!("Error creating WebSocket client: HUB_URL environment variable not set");
             } else {
-                log::debug!("WebSocket client not configured: HUB_URL environment variable not set");
+                log::debug!(
+                    "WebSocket client not configured: HUB_URL environment variable not set"
+                );
             }
             None
         }
-        Err(err @ (WebSocketConfigError::InvalidUrl(_)
-        | WebSocketConfigError::Tls(_)
-        | WebSocketConfigError::Headers(_))) => {
+        Err(
+            err @ (WebSocketConfigError::InvalidUrl(_)
+            | WebSocketConfigError::Tls(_)
+            | WebSocketConfigError::Headers(_)),
+        ) => {
             if matches!(
                 err,
                 WebSocketConfigError::Tls(_) | WebSocketConfigError::Headers(_)
@@ -1011,16 +1015,15 @@ pub async fn run_connection_manager(
     tokio::spawn(async move {
         #[cfg(unix)]
         {
-            let mut term = match tokio::signal::unix::signal(
-                tokio::signal::unix::SignalKind::terminate(),
-            ) {
-                Ok(signal) => signal,
-                Err(_) => {
-                    let _ = tokio::signal::ctrl_c().await;
-                    let _ = signal_tx.send(true);
-                    return;
-                }
-            };
+            let mut term =
+                match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+                    Ok(signal) => signal,
+                    Err(_) => {
+                        let _ = tokio::signal::ctrl_c().await;
+                        let _ = signal_tx.send(true);
+                        return;
+                    }
+                };
             tokio::select! {
                 _ = tokio::signal::ctrl_c() => {}
                 _ = term.recv() => {}
@@ -1067,9 +1070,7 @@ pub async fn run_connection_manager(
                 if let Err(err) = run_websocket(agent, config, events.clone(), shutdown).await {
                     log::warn!("WebSocket connection failed err={err}");
                 }
-                let _ = events
-                    .send(ConnectionEvent::WebSocketDisconnected)
-                    .await;
+                let _ = events.send(ConnectionEvent::WebSocketDisconnected).await;
             }));
         }
 
@@ -1160,7 +1161,10 @@ mod tests {
         );
         assert_eq!(extract_hub_version("beszel_0.12.0\n"), Some((0, 12, 0)));
         assert_eq!(extract_hub_version("SSH-2.0-OpenSSH_9.6"), None);
-        assert_eq!(extract_hub_version("SSH-2.0-beszel_0.13.0-beta1"), Some((0, 13, 0)));
+        assert_eq!(
+            extract_hub_version("SSH-2.0-beszel_0.13.0-beta1"),
+            Some((0, 13, 0))
+        );
     }
 
     #[test]
@@ -1182,7 +1186,10 @@ mod tests {
     fn websocket_url_rewrites_scheme_and_path() {
         let url = websocket_url("http://hub.example.com:8090/base/").unwrap();
         assert_eq!(url.scheme(), "ws");
-        assert_eq!(url.as_str(), "ws://hub.example.com:8090/base/api/beszel/agent-connect");
+        assert_eq!(
+            url.as_str(),
+            "ws://hub.example.com:8090/base/api/beszel/agent-connect"
+        );
         let url = websocket_url("https://hub.example.com").unwrap();
         assert_eq!(url.scheme(), "wss");
         assert_eq!(url.path(), "/api/beszel/agent-connect");
@@ -1213,7 +1220,11 @@ mod tests {
         let signature = private.try_sign(token.as_bytes()).unwrap();
         let keys = vec![private.public_key().clone()];
         assert!(verify_signature(&keys, token, signature.as_bytes()));
-        assert!(!verify_signature(&keys, "other-token", signature.as_bytes()));
+        assert!(!verify_signature(
+            &keys,
+            "other-token",
+            signature.as_bytes()
+        ));
     }
 
     #[derive(Clone)]
@@ -1278,10 +1289,7 @@ mod tests {
         .await
         .unwrap();
         let auth = handle
-            .authenticate_publickey(
-                "hub",
-                PrivateKeyWithHashAlg::new(Arc::new(hub_key), None),
-            )
+            .authenticate_publickey("hub", PrivateKeyWithHashAlg::new(Arc::new(hub_key), None))
             .await
             .unwrap();
         assert!(auth.success());
@@ -1305,7 +1313,10 @@ mod tests {
         channel.eof().await.unwrap();
         let data = read_channel_data(&mut channel).await;
         let value = wire::decode_value(&data).unwrap();
-        assert!(wire::map_get(&value, 1).is_some(), "legacy SystemData field");
+        assert!(
+            wire::map_get(&value, 1).is_some(),
+            "legacy SystemData field"
+        );
         assert!(wire::map_get(&value, 0).is_none(), "request ID is ignored");
 
         // CheckFingerprint is not supported over SSH.

@@ -471,19 +471,14 @@ async fn monitor_dns(target: &str, server: &str) -> Result<i64, String> {
     }
     let start = Instant::now();
     if server.is_empty() {
-        let result = tokio::time::timeout_at(
+        let mut result = tokio::time::timeout_at(
             tokio::time::Instant::from_std(deadline),
             tokio::net::lookup_host((target, 0)),
         )
         .await
         .map_err(|_| "DNS lookup timed out".to_string())?
         .map_err(|e| e.to_string())?;
-        let mut found = false;
-        for _ in result {
-            found = true;
-            break;
-        }
-        if !found {
+        if result.next().is_none() {
             return Err("no addresses resolved".into());
         }
         return Ok(start.elapsed().as_micros() as i64);

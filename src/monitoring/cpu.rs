@@ -19,7 +19,12 @@ pub struct CpuTimes {
 impl CpuTimes {
     pub fn all_and_busy(&self) -> (f64, f64) {
         // Linux excludes guest/guest_nice from total to match kernel accounting.
-        let tot = self.user + self.system + self.idle + self.nice + self.iowait + self.irq
+        let tot = self.user
+            + self.system
+            + self.idle
+            + self.nice
+            + self.iowait
+            + self.irq
             + self.softirq
             + self.steal;
         let busy = tot.saturating_sub(self.idle + self.iowait);
@@ -47,6 +52,9 @@ pub struct CpuCollector {
     last_cores: HashMap<u16, Vec<CpuTimes>>,
     cgroup_samples: HashMap<u16, CgroupCpuSample>,
     force_cgroup: bool,
+    // detect_lxc() reads /proc/self/mountinfo; the answer cannot change
+    // during the process lifetime, so probe once instead of per collect.
+    is_lxc: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -71,25 +79,39 @@ pub fn parse_proc_stat(content: &str) -> (CpuTimes, Vec<CpuTimes>) {
         if !name.starts_with("cpu") {
             continue;
         }
-        let vals: Vec<u64> = parts.filter_map(|p| p.parse::<u64>().ok()).collect();
-        if vals.len() < 4 {
+        let is_total = name == "cpu";
+        if !is_total && !name[3..].chars().all(|c| c.is_ascii_digit()) {
+            continue;
+        }
+        let mut vals = [0u64; 10];
+        let mut n = 0;
+        for part in parts {
+            if n >= vals.len() {
+                break;
+            }
+            if let Ok(v) = part.parse::<u64>() {
+                vals[n] = v;
+                n += 1;
+            }
+        }
+        if n < 4 {
             continue;
         }
         let t = CpuTimes {
-            user: vals.first().copied().unwrap_or(0),
-            nice: vals.get(1).copied().unwrap_or(0),
-            system: vals.get(2).copied().unwrap_or(0),
-            idle: vals.get(3).copied().unwrap_or(0),
-            iowait: vals.get(4).copied().unwrap_or(0),
-            irq: vals.get(5).copied().unwrap_or(0),
-            softirq: vals.get(6).copied().unwrap_or(0),
-            steal: vals.get(7).copied().unwrap_or(0),
-            guest: vals.get(8).copied().unwrap_or(0),
-            guest_nice: vals.get(9).copied().unwrap_or(0),
+            user: vals[0],
+            nice: vals[1],
+            system: vals[2],
+            idle: vals[3],
+            iowait: vals[4],
+            irq: vals[5],
+            softirq: vals[6],
+            steal: vals[7],
+            guest: vals[8],
+            guest_nice: vals[9],
         };
-        if name == "cpu" {
+        if is_total {
             total = t;
-        } else if name[3..].chars().all(|c| c.is_ascii_digit()) {
+        } else {
             cores.push(t);
         }
     }
@@ -136,7 +158,11 @@ pub fn detect_lxc() -> bool {
             if let Some((left, right)) = line.split_once(" - ") {
                 let fields: Vec<&str> = left.split_whitespace().collect();
                 let post: Vec<&str> = right.split_whitespace().collect();
-                if fields.len() >= 5 && !post.is_empty() && fields[4] == "/proc/stat" && post[0] == "fuse.lxcfs" {
+                if fields.len() >= 5
+                    && !post.is_empty()
+                    && fields[4] == "/proc/stat"
+                    && post[0] == "fuse.lxcfs"
+                {
                     return true;
                 }
             }
@@ -239,8 +265,16 @@ pub fn cpu_quota_cores(dir: &str) -> Option<f64> {
             }
         }
     }
-    let q = fs::read_to_string(format!("{dir}/cpu.cfs_quota_us")).ok()?.trim().parse::<f64>().ok()?;
-    let p = fs::read_to_string(format!("{dir}/cpu.cfs_period_us")).ok()?.trim().parse::<f64>().ok()?;
+    let q = fs::read_to_string(format!("{dir}/cpu.cfs_quota_us"))
+        .ok()?
+        .trim()
+        .parse::<f64>()
+        .ok()?;
+    let p = fs::read_to_string(format!("{dir}/cpu.cfs_period_us"))
+        .ok()?
+        .trim()
+        .parse::<f64>()
+        .ok()?;
     if q > 0.0 && p > 0.0 {
         Some(q / p)
     } else {
@@ -307,7 +341,11 @@ fn read_cgroup_sample() -> Option<CgroupCpuSample> {
         }
     }
     let dir = cgroup_v1_dir("cpuacct")?;
-    let usage_ns = fs::read_to_string(format!("{dir}/cpuacct.usage")).ok()?.trim().parse::<u64>().ok()?;
+    let usage_ns = fs::read_to_string(format!("{dir}/cpuacct.usage"))
+        .ok()?
+        .trim()
+        .parse::<u64>()
+        .ok()?;
     let mut user_usec = 0u64;
     let mut system_usec = 0u64;
     if let Ok(raw) = fs::read_to_string(format!("{dir}/cpuacct.stat")) {
@@ -337,9 +375,10 @@ impl CpuCollector {
     pub fn new(force_cgroup: bool) -> Self {
         let mut c = Self {
             force_cgroup,
+            is_lxc: detect_lxc(),
             ..Default::default()
         };
-        if force_cgroup || detect_lxc() {
+        if force_cgroup || c.is_lxc {
             if let Some(sample) = read_cgroup_sample() {
                 c.cgroup_samples.insert(60_000, sample);
             }
@@ -353,7 +392,7 @@ impl CpuCollector {
     }
 
     fn use_cgroup(&self) -> bool {
-        self.force_cgroup || detect_lxc()
+        self.force_cgroup || self.is_lxc
     }
 
     fn cgroup_metrics(&mut self, cache_time_ms: u16) -> Option<CpuMetrics> {
@@ -383,8 +422,10 @@ impl CpuCollector {
         let cores = if cur.cores > 0.0 { cur.cores } else { 1.0 };
         let window = elapsed_usec * cores;
         let total = clamp_percent((cur.usage_usec - prev.usage_usec) as f64 / window * 100.0);
-        let user = clamp_percent(cur.user_usec.saturating_sub(prev.user_usec) as f64 / window * 100.0);
-        let system = clamp_percent(cur.system_usec.saturating_sub(prev.system_usec) as f64 / window * 100.0);
+        let user =
+            clamp_percent(cur.user_usec.saturating_sub(prev.user_usec) as f64 / window * 100.0);
+        let system =
+            clamp_percent(cur.system_usec.saturating_sub(prev.system_usec) as f64 / window * 100.0);
         Some(CpuMetrics {
             total,
             user,
@@ -396,11 +437,18 @@ impl CpuCollector {
     }
 
     pub fn collect(&mut self, cache_time_ms: u16) -> CpuMetrics {
+        self.collect_with_cores(cache_time_ms).0
+    }
+
+    /// Total metrics and per-core usage from a single /proc/stat
+    /// read+parse (previously collect() and per_core_usage() each did
+    /// their own, doubling the cost of the hottest collector).
+    pub fn collect_with_cores(&mut self, cache_time_ms: u16) -> (CpuMetrics, Vec<u8>) {
         if let Some(metrics) = self.cgroup_metrics(cache_time_ms) {
-            return metrics;
+            return (metrics, Vec::new());
         }
         let content = fs::read_to_string("/proc/stat").unwrap_or_default();
-        let (current, _) = parse_proc_stat(&content);
+        let (current, current_cores) = parse_proc_stat(&content);
         let prev = self
             .last_total
             .get(&cache_time_ms)
@@ -408,28 +456,25 @@ impl CpuCollector {
             .copied()
             .unwrap_or_default();
         self.last_total.insert(cache_time_ms, current);
-        metrics_from_times(prev, current)
-    }
+        let metrics = metrics_from_times(prev, current);
 
-    pub fn per_core_usage(&mut self, cache_time_ms: u16) -> Vec<u8> {
-        let content = fs::read_to_string("/proc/stat").unwrap_or_default();
-        let (_, current) = parse_proc_stat(&content);
-        if current.is_empty() {
-            return Vec::new();
-        }
         let previous = self
             .last_cores
             .get(&cache_time_ms)
             .or_else(|| self.last_cores.get(&60_000))
             .cloned()
             .unwrap_or_default();
-        let len = previous.len().min(current.len());
+        let len = previous.len().min(current_cores.len());
         let mut usage = Vec::with_capacity(len);
         for i in 0..len {
-            usage.push(calculate_busy(previous[i], current[i]).round() as u8);
+            usage.push(calculate_busy(previous[i], current_cores[i]).round() as u8);
         }
-        self.last_cores.insert(cache_time_ms, current);
-        usage
+        self.last_cores.insert(cache_time_ms, current_cores);
+        (metrics, usage)
+    }
+
+    pub fn per_core_usage(&mut self, cache_time_ms: u16) -> Vec<u8> {
+        self.collect_with_cores(cache_time_ms).1
     }
 
     pub fn cpu_breakdown(metrics: &CpuMetrics) -> Vec<f64> {

@@ -1,4 +1,4 @@
-use crate::config::{get_env, parse_duration, round_two, bytes_to_megabytes};
+use crate::config::{bytes_to_megabytes, get_env, parse_duration, round_two};
 use crate::monitoring::wildcard_match;
 use crate::wire::ContainerStats;
 use serde::Deserialize;
@@ -91,8 +91,7 @@ struct ApiHealth {
     status: String,
 }
 
-#[derive(Debug, Default, Deserialize)]
-#[derive(Clone)]
+#[derive(Debug, Default, Deserialize, Clone)]
 struct ApiPort {
     #[serde(rename = "PublicPort", default)]
     public_port: u16,
@@ -277,6 +276,12 @@ impl DockerManager {
         })
     }
 
+    pub fn mark_podman(&mut self, podman: bool) {
+        if podman {
+            self.is_podman = true;
+        }
+    }
+
     pub async fn refresh_host(&mut self) -> (bool, String, String, i64, u64) {
         // Returns (podman, os, kernel, ncpu, memtotal)
         let mut info = (self.is_podman, String::new(), String::new(), 0i64, 0u64);
@@ -326,11 +331,7 @@ impl DockerManager {
                 .first()
                 .map(|n| n.trim_start_matches('/').to_string())
                 .unwrap_or_else(|| id.clone());
-            if self
-                .exclude
-                .iter()
-                .any(|p| wildcard_match(p, &raw_name))
-            {
+            if self.exclude.iter().any(|p| wildcard_match(p, &raw_name)) {
                 continue;
             }
             valid.insert(id.clone());
@@ -354,9 +355,7 @@ impl DockerManager {
             };
             let (status_text, health) = parse_docker_status(&ctr.status);
             let stats_resp = match self
-                .request(&format!(
-                    "/containers/{id}/stats?stream=0&one-shot=1"
-                ))
+                .request(&format!("/containers/{id}/stats?stream=0&one-shot=1"))
                 .await
             {
                 Ok(r) if r.status == 200 => r,
