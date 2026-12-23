@@ -5,6 +5,7 @@ use crate::fingerprint::get_fingerprint;
 use crate::monitoring::cpu::CpuCollector;
 use crate::monitoring::disk::DiskCollector;
 use crate::monitoring::docker::DockerManager;
+use crate::monitoring::gpu::GpuManager;
 use crate::monitoring::memory::MemoryCollector;
 use crate::monitoring::monitors::{sync_response_value, MonitorManager};
 use crate::monitoring::network::NetworkCollector;
@@ -52,6 +53,7 @@ struct AgentInner {
     network: NetworkCollector,
     sensors: SensorCollector,
     docker: DockerManager,
+    gpu: Option<GpuManager>,
     systemd: Option<SystemdManager>,
     smart: Option<SmartManager>,
     storage: StoragePoolManager,
@@ -129,6 +131,7 @@ impl Agent {
             network: NetworkCollector::new(),
             sensors: SensorCollector::new(),
             docker,
+            gpu: GpuManager::start(),
             systemd: None,
             smart,
             storage: StoragePoolManager::new(),
@@ -387,6 +390,18 @@ impl Agent {
         data.stats.battery = sensor_result.battery;
         data.stats.batteries = sensor_result.batteries.clone();
 
+        if let Some(gpu) = &inner.gpu {
+            let gpu_data = gpu.current(cache_time_ms);
+            for gpu in gpu_data.values() {
+                if gpu.temperature > 0.0 {
+                    data.stats
+                        .temperatures
+                        .insert(gpu.name.clone(), gpu.temperature);
+                }
+            }
+            data.stats.gpu_data = gpu_data;
+        }
+
         let (cpu_metrics, cpu_cores_usage) = inner.cpu.collect_with_cores(cache_time_ms);
         data.stats.cpu = round_two(cpu_metrics.total);
         data.stats.cpu_breakdown = CpuCollector::cpu_breakdown(&cpu_metrics);
@@ -489,7 +504,13 @@ impl Agent {
             &mut data.info,
             &data.stats,
             &inner.details,
-            sensor_result.dashboard_temp,
+            sensor_result.dashboard_temp.max(
+                data.stats
+                    .gpu_data
+                    .values()
+                    .map(|g| g.temperature)
+                    .fold(0.0_f64, f64::max),
+            ),
         );
         data.info.threads = inner.details.threads;
         data.info.wifi = inner.info.wifi.clone();

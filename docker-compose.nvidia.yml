@@ -1,0 +1,32 @@
+# Beszel Agent (Rust) with NVIDIA GPU monitoring.
+# Requires the NVIDIA Container Toolkit on the host:
+# https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/latest/install-guide.html
+services:
+  beszel-agent:
+    image: ghcr.io/forkprince/beszel-rust/nvidia:latest
+    # Slim variant (distroless, toolkit mounts nvidia-smi/NVML):
+    # image: ghcr.io/forkprince/beszel-rust/nvidia:slim
+    container_name: beszel-agent
+    restart: unless-stopped
+    network_mode: host
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+      - beszel_agent_data:/var/lib/beszel-agent
+    environment:
+      KEY: 'ssh-ed25519 AAAA...'
+      # TOKEN: ''
+      # HUB_URL: ''
+      # NVML lets idle GPUs enter RTD3 power saving; remove to use
+      # the default nvidia-smi collector.
+      GPU_COLLECTOR: nvml
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities:
+                - utility
+
+volumes:
+  beszel_agent_data:

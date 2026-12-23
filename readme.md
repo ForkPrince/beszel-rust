@@ -21,6 +21,27 @@ Add `-t "$TOKEN" -url http://hub.example.com:8090` for WebSocket setups,
 the script updates the binary and preserves the existing configuration in
 `/opt/beszel-agent/env`.
 
+## Docker
+
+```sh
+docker run -d --name beszel-agent --network host \
+  -v /var/run/docker.sock:/var/run/docker.sock:ro \
+  -v beszel_agent_data:/var/lib/beszel-agent \
+  -e KEY="ssh-ed25519 AAAA... hub" \
+  ghcr.io/forkprince/beszel-rust:latest
+```
+
+### NVIDIA GPU
+
+`ghcr.io/forkprince/beszel-rust/nvidia` (and `:slim`, a distroless
+variant) is the alternative to `henrygd/beszel-agent-nvidia`. It needs
+the NVIDIA Container Toolkit on the host and a device reservation; see
+[docker-compose.nvidia.yml](docker-compose.nvidia.yml). GPU metrics are
+collected with `nvidia-smi` by default; set `GPU_COLLECTOR=nvml` to use
+NVML instead, which lets idle GPUs enter RTD3 power saving. The same
+collectors work outside Docker when `nvidia-smi`/`libnvidia-ml.so.1`
+are present on the host.
+
 ## Build and test
 
 ```sh

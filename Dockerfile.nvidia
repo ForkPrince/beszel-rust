@@ -1,0 +1,83 @@
+# syntax=docker/dockerfile:1
+# =============================================================================
+# Beszel Agent (Rust) - NVIDIA GPU image
+# Alternative to henrygd/beszel-agent-nvidia.
+#
+# The agent collects NVIDIA GPU metrics via nvidia-smi (default) or NVML
+# (GPU_COLLECTOR=nvml). Both are injected by the NVIDIA Container Toolkit
+# on the host; the CUDA base image provides the matching user-space
+# environment upstream uses. Requires the toolkit + a device reservation:
+#
+#   services:
+#     beszel-agent:
+#       image: ghcr.io/forkprince/beszel-rust/nvidia:latest
+#       restart: unless-stopped
+#       network_mode: host
+#       volumes:
+#         - /var/run/docker.sock:/var/run/docker.sock:ro
+#         - beszel_agent_data:/var/lib/beszel-agent
+#       environment:
+#         KEY: 'ssh-ed25519 AAAA...'
+#         GPU_COLLECTOR: nvml
+#       deploy:
+#         resources:
+#           reservations:
+#             devices:
+#               - driver: nvidia
+#                 count: all
+#                 capabilities: [utility]
+# =============================================================================
+
+# -----------------------------------------------------------------------------
+# Stage 1: Rust builder (same dummy-crate guard as the main Dockerfile)
+# -----------------------------------------------------------------------------
+FROM rust:1-bookworm AS builder
+
+WORKDIR /src
+
+COPY Cargo.toml Cargo.lock ./
+RUN mkdir -p src && echo 'fn main() {}' > src/main.rs && echo '' > src/lib.rs \
+    && cargo build --release --locked 2>/dev/null || true \
+    && rm -rf src target/release/beszel-agent \
+       target/release/deps/libbeszel_agent* \
+       target/release/deps/beszel_agent-* \
+       target/release/deps/beszel-agent-* \
+       target/release/.fingerprint/beszel_agent-* \
+       target/release/.fingerprint/beszel-agent-*
+
+COPY . .
+RUN touch src/main.rs src/lib.rs \
+    && cargo build --release --locked \
+    && cp target/release/beszel-agent /beszel-agent \
+    && /beszel-agent --version | grep -q '^beszel-agent '
+
+# -----------------------------------------------------------------------------
+# Stage 2: Final image
+# -----------------------------------------------------------------------------
+FROM nvidia/cuda:12.8.1-base-ubuntu24.04
+
+# smartmontools + ZFS utilities for SMART/ZFS monitoring, matching the
+# upstream NVIDIA image. ca-certificates for hub TLS.
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends \
+       ca-certificates smartmontools zfsutils-linux \
+    && apt-get clean && rm -rf /var/lib/apt/lists/*
+
+COPY --from=builder /beszel-agent /usr/local/bin/beszel-agent
+RUN chmod +x /usr/local/bin/beszel-agent \
+    && /usr/local/bin/beszel-agent --version | grep -q '^beszel-agent '
+
+ENV DATA_DIR=/var/lib/beszel-agent \
+    LISTEN=:45876 \
+    NVIDIA_VISIBLE_DEVICES=all \
+    NVIDIA_DRIVER_CAPABILITIES=utility
+
+RUN mkdir -p /var/lib/beszel-agent
+VOLUME ["/var/lib/beszel-agent"]
+
+EXPOSE 45876
+
+HEALTHCHECK --interval=30s --timeout=5s --start-period=5s --retries=3 \
+    CMD ["beszel-agent", "health"]
+
+ENTRYPOINT ["/usr/local/bin/beszel-agent"]

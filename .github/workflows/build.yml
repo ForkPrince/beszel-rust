@@ -139,3 +139,42 @@ jobs:
           tags: |
             ${{ env.REGISTRY }}/${{ steps.lowercase.outputs.repo }}:latest
             ${{ env.REGISTRY }}/${{ steps.lowercase.outputs.repo }}:${{ github.sha }}
+
+  # NVIDIA GPU image (alternative to henrygd/beszel-agent-nvidia) plus a
+  # distroless slim variant. Published as ghcr.io/forkprince/beszel-rust/nvidia.
+  docker-nvidia:
+    needs: test
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - dockerfile: Dockerfile.nvidia
+            tags: |
+              ghcr.io/forkprince/beszel-rust/nvidia:latest
+              ghcr.io/forkprince/beszel-rust/nvidia:${{ github.sha }}
+          - dockerfile: Dockerfile.nvidia-slim
+            tags: |
+              ghcr.io/forkprince/beszel-rust/nvidia:slim
+              ghcr.io/forkprince/beszel-rust/nvidia:slim-${{ github.sha }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-qemu-action@v3
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Build and push
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: ${{ matrix.dockerfile }}
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ${{ matrix.tags }}

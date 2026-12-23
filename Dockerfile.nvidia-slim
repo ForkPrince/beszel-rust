@@ -1,0 +1,75 @@
+# syntax=docker/dockerfile:1
+# =============================================================================
+# Beszel Agent (Rust) - NVIDIA GPU image, slim variant
+# Alternative to henrygd/beszel-agent-nvidia:slim.
+#
+# Distroless base with no shell or package manager. nvidia-smi and
+# libnvidia-ml.so.1 are NOT bundled: the NVIDIA Container Toolkit on the
+# host mounts the driver utilities/libraries into the container, which
+# is all the agent's nvidia-smi/NVML collectors need.
+# =============================================================================
+
+FROM rust:1-bookworm AS builder
+
+WORKDIR /src
+
+COPY Cargo.toml Cargo.lock ./
+RUN mkdir -p src && echo 'fn main() {}' > src/main.rs && echo '' > src/lib.rs \
+    && cargo build --release --locked 2>/dev/null || true \
+    && rm -rf src target/release/beszel-agent \
+       target/release/deps/libbeszel_agent* \
+       target/release/deps/beszel_agent-* \
+       target/release/deps/beszel-agent-* \
+       target/release/.fingerprint/beszel_agent-* \
+       target/release/.fingerprint/beszel-agent-*
+
+COPY . .
+RUN touch src/main.rs src/lib.rs \
+    && cargo build --release --locked \
+    && cp target/release/beszel-agent /beszel-agent \
+    && /beszel-agent --version | grep -q '^beszel-agent '
+
+# smartctl/zpool/zfs plus their runtime libraries, copied into the
+# distroless rootfs the same way upstream's slim image does it.
+FROM debian:bookworm-slim AS tools-builder
+RUN sed -i 's/Components: main/Components: main contrib/' /etc/apt/sources.list.d/debian.sources \
+    && apt-get update \
+    && apt-get install -y --no-install-recommends smartmontools zfsutils-linux \
+    && rm -rf /var/lib/apt/lists/*
+RUN set -eux; \
+    mkdir -p /out/rootfs/usr/share /out/rootfs/usr/sbin; \
+    if [ -d /usr/share/smartmontools ]; then \
+      cp -a /usr/share/smartmontools /out/rootfs/usr/share/; \
+    fi; \
+    for bin in /usr/sbin/smartctl /usr/sbin/zpool /usr/sbin/zfs; do \
+      cp -v "$bin" "/out/rootfs$bin"; \
+      ldd "$bin" | awk '{print $3}' | grep '^/' | while read -r lib; do \
+        mkdir -p "/out/rootfs$(dirname "$lib")"; \
+        cp -v "$lib" "/out/rootfs$lib"; \
+      done; \
+      interp="$(ldd "$bin" | awk '/ld-linux/ {print $1}')"; \
+      if [ -n "$interp" ] && [ -e "$interp" ]; then \
+        mkdir -p "/out/rootfs$(dirname "$interp")"; \
+        cp -v "$interp" "/out/rootfs$interp"; \
+      fi; \
+    done
+
+FROM gcr.io/distroless/base-debian12
+
+COPY --from=builder /beszel-agent /usr/local/bin/beszel-agent
+COPY --from=tools-builder /out/rootfs/ /
+
+ENV DATA_DIR=/var/lib/beszel-agent \
+    LISTEN=:45876 \
+    NVIDIA_VISIBLE_DEVICES=all \
+    NVIDIA_DRIVER_CAPABILITIES=utility
+
+VOLUME ["/var/lib/beszel-agent"]
+WORKDIR /var/lib/beszel-agent
+
+EXPOSE 45876
+
+HEALTHCHECK --interval=30s --timeout=5s --start-period=5s --retries=3 \
+    CMD ["/usr/local/bin/beszel-agent", "health"]
+
+ENTRYPOINT ["/usr/local/bin/beszel-agent"]

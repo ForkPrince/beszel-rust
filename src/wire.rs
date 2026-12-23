@@ -310,6 +310,7 @@ impl FsStats {
 #[derive(Clone, Debug, Default)]
 pub struct GPUData {
     pub name: String,
+    /// Not encoded in GPUData; surfaced via Stats temperatures.
     pub temperature: f64,
     pub memory_used: f64,
     pub memory_total: f64,
