@@ -167,7 +167,12 @@ impl NetworkCollector {
             return NetworkResult::default();
         }
         result.bandwidth = [total_sent, total_recv];
-        let (wifi_signals, wifi) = collect_wifi();
+        let (wifi_signals, wifi) =
+            if get_env("SKIP_WIFI").map(|v| v == "true").unwrap_or(false) {
+                (Default::default(), Default::default())
+            } else {
+                collect_wifi()
+            };
         result.wifi_signals = wifi_signals;
         result.wifi = wifi;
         result

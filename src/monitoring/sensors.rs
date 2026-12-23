@@ -19,6 +19,16 @@ fn scale_temperature(temp: f64) -> f64 {
     }
 }
 
+/// Sensor keys as the Go agent (gopsutil) reports them: lowercased with
+/// spaces as underscores, e.g. "coretemp_package_id_0", "nvme_composite".
+/// Without this the hub sees the Rust agent's sensors as different
+/// series from the Go agent's ("coretemp_Package id 0").
+fn normalize_sensor_key(chip: &str, label: &str) -> String {
+    format!("{chip}_{label}")
+        .to_ascii_lowercase()
+        .replace(' ', "_")
+}
+
 fn is_gpu_key(key: &str) -> bool {
     let k = key.trim().to_ascii_lowercase();
     ["xe", "i915", "amdgpu", "radeon", "nvidia", "nouveau"]
@@ -111,9 +121,9 @@ fn read_temperatures(root: &Path) -> Vec<TempReading> {
             let base = fname.trim_end_matches("_input");
             let label = read_trim(&chip_dir.join(format!("{base}_label")));
             let key = if !label.is_empty() {
-                format!("{chip_name}_{label}")
+                normalize_sensor_key(&chip_name, &label)
             } else {
-                format!("{chip_name}_{base}")
+                normalize_sensor_key(&chip_name, base)
             };
             readings.push(TempReading { key, value });
         }
@@ -173,9 +183,9 @@ fn read_fans(root: &Path) -> Vec<(String, String, u16)> {
             let base = fname.trim_end_matches("_input");
             let label = read_trim(&sensor_dir.join(format!("{base}_label")));
             let key = if !label.is_empty() {
-                format!("{chip_name}_{label}")
+                normalize_sensor_key(&chip_name, &label)
             } else {
-                format!("{chip_name}_{base}")
+                normalize_sensor_key(&chip_name, base)
             };
             if let Ok(raw) = fs::read_to_string(&input) {
                 if let Ok(rpm) = raw.trim().parse::<i64>() {
@@ -316,7 +326,10 @@ impl SensorCollector {
         Self {
             sensors_filter: NameFilter::parse(&sensors_env),
             skip_collection: sensors_set && sensors_env.is_empty(),
-            primary_sensor: get_env("PRIMARY_SENSOR").unwrap_or_default(),
+            primary_sensor: get_env("PRIMARY_SENSOR")
+                .unwrap_or_default()
+                .to_ascii_lowercase()
+                .replace(' ', "_"),
             skip_gpu: get_env("SKIP_GPU").map(|v| v == "true").unwrap_or(false),
             skip_fans: fan_set && fan_env.is_empty(),
             fan_filter: NameFilter::parse(&fan_env),
@@ -368,5 +381,20 @@ impl SensorCollector {
         result.battery = battery;
         result.batteries = batteries;
         result
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::normalize_sensor_key;
+
+    #[test]
+    fn sensor_keys_match_go_agent() {
+        assert_eq!(
+            normalize_sensor_key("coretemp", "Package id 0"),
+            "coretemp_package_id_0"
+        );
+        assert_eq!(normalize_sensor_key("nvme", "Composite"), "nvme_composite");
+        assert_eq!(normalize_sensor_key("coretemp", "Core 3"), "coretemp_core_3");
     }
 }
