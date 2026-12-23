@@ -31,25 +31,33 @@ impl MemInfo {
 
 pub fn read_meminfo() -> Option<MemInfo> {
     let content = fs::read_to_string("/proc/meminfo").ok()?;
-    let mut values: HashMap<String, u64> = HashMap::new();
+    let mut info = MemInfo::default();
+    let mut found = 0u8;
     for line in content.lines() {
         let Some((key, rest)) = line.split_once(':') else { continue };
-        let Some(num) = rest.split_whitespace().next() else { continue };
-        if let Ok(v) = num.parse::<u64>() {
-            values.insert(key.trim().to_string(), v.saturating_mul(1024));
+        let slot = match key {
+            "MemTotal" => &mut info.mem_total,
+            "MemFree" => &mut info.mem_free,
+            "MemAvailable" => &mut info.mem_available,
+            "Buffers" => &mut info.buffers,
+            "Cached" => &mut info.cached,
+            "SReclaimable" => &mut info.sreclaimable,
+            "Shmem" => &mut info.shmem,
+            "SwapTotal" => &mut info.swap_total,
+            "SwapFree" => &mut info.swap_free,
+            _ => continue,
+        };
+        if let Some(num) = rest.split_whitespace().next() {
+            if let Ok(v) = num.parse::<u64>() {
+                *slot = v.saturating_mul(1024);
+                found += 1;
+                if found == 9 {
+                    break;
+                }
+            }
         }
     }
-    Some(MemInfo {
-        mem_total: *values.get("MemTotal").unwrap_or(&0),
-        mem_free: *values.get("MemFree").unwrap_or(&0),
-        mem_available: *values.get("MemAvailable").unwrap_or(&0),
-        buffers: *values.get("Buffers").unwrap_or(&0),
-        cached: *values.get("Cached").unwrap_or(&0),
-        sreclaimable: *values.get("SReclaimable").unwrap_or(&0),
-        shmem: *values.get("Shmem").unwrap_or(&0),
-        swap_total: *values.get("SwapTotal").unwrap_or(&0),
-        swap_free: *values.get("SwapFree").unwrap_or(&0),
-    })
+    Some(info)
 }
 
 #[derive(Clone, Copy, Debug, Default)]

@@ -69,7 +69,7 @@ struct TempReading {
     value: f64,
 }
 
-fn read_temperatures(root: &Path) -> Vec<TempReading> {
+fn discover_temperatures(root: &Path) -> Vec<(String, PathBuf)> {
     let hwmon_dir = root.join("class/hwmon");
     let mut readings = Vec::new();
     let Ok(entries) = fs::read_dir(&hwmon_dir) else {
@@ -108,16 +108,6 @@ fn read_temperatures(root: &Path) -> Vec<TempReading> {
             let Some(fname) = input.file_name().and_then(|n| n.to_str()) else {
                 continue;
             };
-            let Ok(raw) = fs::read_to_string(&input) else {
-                continue;
-            };
-            let Ok(mut value) = raw.trim().parse::<f64>() else {
-                continue;
-            };
-            value /= 1000.0;
-            if value > 0.0 && value < 1.0 {
-                value = scale_temperature(value);
-            }
             let base = fname.trim_end_matches("_input");
             let label = read_trim(&chip_dir.join(format!("{base}_label")));
             let key = if !label.is_empty() {
@@ -125,13 +115,34 @@ fn read_temperatures(root: &Path) -> Vec<TempReading> {
             } else {
                 normalize_sensor_key(&chip_name, base)
             };
-            readings.push(TempReading { key, value });
+            readings.push((key, input));
         }
     }
     readings
 }
 
-fn read_fans(root: &Path) -> Vec<(String, String, u16)> {
+fn read_temperatures_from(list: &[(String, PathBuf)]) -> Vec<TempReading> {
+    let mut readings = Vec::with_capacity(list.len());
+    for (key, input) in list {
+        let Ok(raw) = fs::read_to_string(input) else {
+            continue;
+        };
+        let Ok(mut value) = raw.trim().parse::<f64>() else {
+            continue;
+        };
+        value /= 1000.0;
+        if value > 0.0 && value < 1.0 {
+            value = scale_temperature(value);
+        }
+        readings.push(TempReading {
+            key: key.clone(),
+            value,
+        });
+    }
+    readings
+}
+
+fn discover_fans(root: &Path) -> Vec<(String, String, PathBuf)> {
     let hwmon_dir = root.join("class/hwmon");
     let Ok(entries) = fs::read_dir(&hwmon_dir) else {
         return Vec::new();
@@ -187,11 +198,19 @@ fn read_fans(root: &Path) -> Vec<(String, String, u16)> {
             } else {
                 normalize_sensor_key(&chip_name, base)
             };
-            if let Ok(raw) = fs::read_to_string(&input) {
-                if let Ok(rpm) = raw.trim().parse::<i64>() {
-                    if rpm >= 0 && rpm <= u16::MAX as i64 {
-                        out.push((key, chip_name.clone(), rpm as u16));
-                    }
+            out.push((key, chip_name.clone(), input));
+        }
+    }
+    out
+}
+
+fn read_fans_from(list: &[(String, String, PathBuf)]) -> Vec<(String, String, u16)> {
+    let mut out = Vec::with_capacity(list.len());
+    for (key, chip, input) in list {
+        if let Ok(raw) = fs::read_to_string(input) {
+            if let Ok(rpm) = raw.trim().parse::<i64>() {
+                if rpm >= 0 && rpm <= u16::MAX as i64 {
+                    out.push((key.clone(), chip.clone(), rpm as u16));
                 }
             }
         }
@@ -311,6 +330,15 @@ pub struct SensorCollector {
     skip_gpu: bool,
     skip_fans: bool,
     fan_filter: NameFilter,
+    timeout: Option<std::time::Duration>,
+    // hwmon discovery (keys + paths) cached for 60s; values read fresh.
+    discovery: std::sync::Mutex<
+        Option<(
+            std::time::Instant,
+            Vec<(String, PathBuf)>,
+            Vec<(String, String, PathBuf)>,
+        )>,
+    >,
 }
 
 impl SensorCollector {
@@ -333,33 +361,54 @@ impl SensorCollector {
             skip_gpu: get_env("SKIP_GPU").map(|v| v == "true").unwrap_or(false),
             skip_fans: fan_set && fan_env.is_empty(),
             fan_filter: NameFilter::parse(&fan_env),
+            timeout: get_env("SENSORS_TIMEOUT").map(|value| {
+                crate::config::parse_duration(&value).unwrap_or_else(|| {
+                    log::warn!("Invalid SENSORS_TIMEOUT value={value}");
+                    std::time::Duration::from_secs(2)
+                })
+            }),
+            discovery: std::sync::Mutex::new(None),
         }
+    }
+
+    fn discovery(
+        &self,
+    ) -> (Vec<(String, PathBuf)>, Vec<(String, String, PathBuf)>) {
+        let mut guard = self.discovery.lock().unwrap();
+        let stale = guard
+            .as_ref()
+            .map(|(at, _, _)| at.elapsed() >= std::time::Duration::from_secs(60))
+            .unwrap_or(true);
+        if stale {
+            let root = sys_root();
+            *guard = Some((
+                std::time::Instant::now(),
+                discover_temperatures(&root),
+                discover_fans(&root),
+            ));
+        }
+        let (_, temps, fans) = guard.as_ref().unwrap();
+        (temps.clone(), fans.clone())
     }
 
     pub fn collect(&self) -> SensorResult {
         let mut result = SensorResult::default();
+        let (temp_list, fan_list) = self.discovery();
         if !self.skip_collection {
-            let root = sys_root();
             // SENSORS_TIMEOUT bounds the hwmon read (some drivers block);
-            // default matches the Go agent.
-            // Only pay for the watchdog thread when a timeout is
-            // configured; the default read is direct.
-            let readings = match get_env("SENSORS_TIMEOUT") {
-                Some(value) => {
-                    let timeout = crate::config::parse_duration(&value).unwrap_or_else(|| {
-                        log::warn!("Invalid SENSORS_TIMEOUT value={value}");
-                        std::time::Duration::from_secs(2)
-                    });
+            // only pay for the watchdog thread when it is configured.
+            let readings = match self.timeout {
+                Some(timeout) => {
                     let (tx, rx) = std::sync::mpsc::channel();
                     std::thread::spawn(move || {
-                        let _ = tx.send(read_temperatures(&root));
+                        let _ = tx.send(read_temperatures_from(&temp_list));
                     });
                     rx.recv_timeout(timeout).unwrap_or_else(|_| {
                         log::warn!("Error updating temperatures: sensor read timed out");
                         Vec::new()
                     })
                 }
-                None => read_temperatures(&root),
+                None => read_temperatures_from(&temp_list),
             };
             let mut claimed: HashSet<String> = HashSet::new();
             for (i, reading) in readings.into_iter().enumerate() {
@@ -386,8 +435,7 @@ impl SensorCollector {
             }
         }
         if !self.skip_fans {
-            let root = sys_root();
-            for (key, chip, rpm) in read_fans(&root) {
+            for (key, chip, rpm) in read_fans_from(&fan_list) {
                 if self.skip_gpu && is_gpu_chip(&chip) {
                     continue;
                 }

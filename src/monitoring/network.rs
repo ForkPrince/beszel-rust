@@ -16,12 +16,12 @@ fn parse_proc_net_dev(content: &str) -> BTreeMap<String, NicCounters> {
     for line in content.lines().skip(2) {
         let Some((name, stats)) = line.split_once(':') else { continue };
         let name = name.trim();
-        let fields: Vec<&str> = stats.split_whitespace().collect();
-        if fields.len() < 16 {
-            continue;
-        }
-        let recv = fields[0].parse::<u64>().unwrap_or(0);
-        let sent = fields[8].parse::<u64>().unwrap_or(0);
+        let mut fields = stats.split_whitespace();
+        let recv = fields.next().and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
+        let sent = fields
+            .nth(7)
+            .and_then(|v| v.parse::<u64>().ok())
+            .unwrap_or(0);
         out.insert(name.to_string(), NicCounters { sent, recv });
     }
     out
@@ -46,6 +46,9 @@ pub struct NetworkCollector {
     valid: BTreeMap<String, bool>,
     nics: Option<NameFilter>,
     baselines: HashMap<u16, HashMap<String, NicBaseline>>,
+    skip_wifi: bool,
+    wifi_ifaces: Vec<String>,
+    wifi_discovered_at: Option<Instant>,
 }
 
 impl NetworkCollector {
@@ -55,6 +58,9 @@ impl NetworkCollector {
             valid: BTreeMap::new(),
             nics,
             baselines: HashMap::new(),
+            skip_wifi: get_env("SKIP_WIFI").map(|v| v == "true").unwrap_or(false),
+            wifi_ifaces: Vec::new(),
+            wifi_discovered_at: None,
         };
         c.initialize();
         c
@@ -167,30 +173,47 @@ impl NetworkCollector {
             return NetworkResult::default();
         }
         result.bandwidth = [total_sent, total_recv];
-        let (wifi_signals, wifi) =
-            if get_env("SKIP_WIFI").map(|v| v == "true").unwrap_or(false) {
-                (Default::default(), Default::default())
-            } else {
-                collect_wifi()
-            };
+        let (wifi_signals, wifi) = if self.skip_wifi {
+            (Default::default(), Default::default())
+        } else {
+            // Wireless interface discovery is cached; signal reads are not.
+            let stale = self
+                .wifi_discovered_at
+                .map(|t| t.elapsed() >= std::time::Duration::from_secs(60))
+                .unwrap_or(true);
+            if stale {
+                self.wifi_ifaces = discover_wifi_ifaces();
+                self.wifi_discovered_at = Some(Instant::now());
+            }
+            collect_wifi(&self.wifi_ifaces)
+        };
         result.wifi_signals = wifi_signals;
         result.wifi = wifi;
         result
     }
 }
 
-fn collect_wifi() -> (BTreeMap<String, i8>, BTreeMap<String, WiFi>) {
+fn discover_wifi_ifaces() -> Vec<String> {
+    let mut ifaces = Vec::new();
+    if let Ok(entries) = fs::read_dir("/sys/class/net") {
+        for entry in entries.flatten() {
+            let wireless = entry.path().join("wireless").exists()
+                || entry.path().join("phy80211").exists();
+            if wireless {
+                ifaces.push(entry.file_name().to_string_lossy().to_string());
+            }
+        }
+    }
+    ifaces
+}
+
+fn collect_wifi(ifaces: &[String]) -> (BTreeMap<String, i8>, BTreeMap<String, WiFi>) {
     let mut signals = BTreeMap::new();
     let mut wifi = BTreeMap::new();
     // Prefer `iw` if available: it gives association state, SSID, and dBm.
-    if let Ok(entries) = fs::read_dir("/sys/class/net") {
-        for entry in entries.flatten() {
-            let iface = entry.file_name().to_string_lossy().to_string();
-            let wireless = entry.path().join("wireless").exists()
-                || entry.path().join("phy80211").exists();
-            if !wireless {
-                continue;
-            }
+    {
+        for iface in ifaces {
+            let iface = iface.clone();
             if let Ok(output) = std::process::Command::new("iw")
                 .args(["dev", &iface, "link"])
                 .output()
