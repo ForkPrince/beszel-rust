@@ -299,7 +299,10 @@ pub async fn start_ssh_server_with_state(
                         Listener::Tcp(listener) => listener
                             .accept()
                             .await
-                            .map(|(stream, peer)| (Box::new(stream) as BoxedStream, Some(peer))),
+                            .map(|(stream, peer)| {
+                                let _ = stream.set_nodelay(true);
+                                (Box::new(stream) as BoxedStream, Some(peer))
+                            }),
                         Listener::Unix(listener, _) => listener
                             .accept()
                             .await
