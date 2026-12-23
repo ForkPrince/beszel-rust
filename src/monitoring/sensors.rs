@@ -342,22 +342,25 @@ impl SensorCollector {
             let root = sys_root();
             // SENSORS_TIMEOUT bounds the hwmon read (some drivers block);
             // default matches the Go agent.
-            let timeout = get_env("SENSORS_TIMEOUT")
-                .and_then(|v| {
-                    crate::config::parse_duration(&v).or_else(|| {
-                        log::warn!("Invalid SENSORS_TIMEOUT value={v}");
-                        None
+            // Only pay for the watchdog thread when a timeout is
+            // configured; the default read is direct.
+            let readings = match get_env("SENSORS_TIMEOUT") {
+                Some(value) => {
+                    let timeout = crate::config::parse_duration(&value).unwrap_or_else(|| {
+                        log::warn!("Invalid SENSORS_TIMEOUT value={value}");
+                        std::time::Duration::from_secs(2)
+                    });
+                    let (tx, rx) = std::sync::mpsc::channel();
+                    std::thread::spawn(move || {
+                        let _ = tx.send(read_temperatures(&root));
+                    });
+                    rx.recv_timeout(timeout).unwrap_or_else(|_| {
+                        log::warn!("Error updating temperatures: sensor read timed out");
+                        Vec::new()
                     })
-                })
-                .unwrap_or(std::time::Duration::from_secs(2));
-            let (tx, rx) = std::sync::mpsc::channel();
-            std::thread::spawn(move || {
-                let _ = tx.send(read_temperatures(&root));
-            });
-            let readings = rx.recv_timeout(timeout).unwrap_or_else(|_| {
-                log::warn!("Error updating temperatures: sensor read timed out");
-                Vec::new()
-            });
+                }
+                None => read_temperatures(&root),
+            };
             let mut claimed: HashSet<String> = HashSet::new();
             for (i, reading) in readings.into_iter().enumerate() {
                 let mut name = reading.key;
