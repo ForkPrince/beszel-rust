@@ -229,10 +229,14 @@ pub fn statvfs_usage(mountpoint: &str) -> Option<(u64, u64, f64)> {
     }
     let frsize = if st.f_frsize > 0 { st.f_frsize as u64 } else { st.f_bsize as u64 };
     let total = (st.f_blocks as u64).saturating_mul(frsize);
-    let free = (st.f_bavail as u64).saturating_mul(frsize);
+    // gopsutil disk.Usage: Used = Total - Free (f_bfree, includes reserved
+    // blocks), UsedPercent = Used / (Used + Available). Using f_bavail for
+    // Used over-reports by the reserved-block margin.
+    let free = (st.f_bfree as u64).saturating_mul(frsize);
+    let avail = (st.f_bavail as u64).saturating_mul(frsize);
     let used = total.saturating_sub(free);
     let pct = if total > 0 {
-        round_two(used as f64 / total as f64 * 100.0)
+        round_two(used as f64 / (used + avail) as f64 * 100.0)
     } else {
         0.0
     };

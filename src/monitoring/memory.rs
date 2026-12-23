@@ -16,16 +16,22 @@ pub struct MemInfo {
 }
 
 impl MemInfo {
-    /// gopsutil exposes Cached including SReclaimable and Used computed the
-    /// same way, which the Go agent's htop-compatible calculation consumes.
+    /// gopsutil exposes Cached including SReclaimable, and Used as
+    /// Total - Available (verified against the Go agent: the older
+    /// total-free-buffers-cached formula under-reports by several
+    /// percent on a busy host).
     pub fn gopsutil_cached(&self) -> u64 {
         self.cached.saturating_add(self.sreclaimable)
     }
     pub fn gopsutil_used(&self) -> u64 {
-        self.mem_total
-            .saturating_sub(self.mem_free)
-            .saturating_sub(self.buffers)
-            .saturating_sub(self.gopsutil_cached())
+        if self.mem_available > 0 {
+            self.mem_total.saturating_sub(self.mem_available)
+        } else {
+            self.mem_total
+                .saturating_sub(self.mem_free)
+                .saturating_sub(self.buffers)
+                .saturating_sub(self.gopsutil_cached())
+        }
     }
 }
 
