@@ -21,9 +21,31 @@ fn init_logging() {
         "error" => LevelFilter::Error,
         _ => LevelFilter::Info,
     };
+    // Match the Go agent's slog text format:
+    //   2026/12/23 17:41:54 INFO message key=value
     let _ = env_logger::Builder::new()
         .filter_level(filter)
-        .format_timestamp_secs()
+        .format(|buf, record| {
+            use std::io::Write;
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs() as i64)
+                .unwrap_or(0);
+            let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+            unsafe { libc::localtime_r(&now, &mut tm) };
+            writeln!(
+                buf,
+                "{:04}/{:02}/{:02} {:02}:{:02}:{:02} {} {}",
+                tm.tm_year + 1900,
+                tm.tm_mon + 1,
+                tm.tm_mday,
+                tm.tm_hour,
+                tm.tm_min,
+                tm.tm_sec,
+                record.level(),
+                record.args()
+            )
+        })
         .try_init();
 }
 
@@ -68,7 +90,6 @@ fn cli() -> Command {
                 .short('c')
                 .long("china-mirrors")
                 .action(ArgAction::SetTrue)
-                .hide(true)
                 .help("Use mirror for update instead of GitHub"),
         )
         .arg(
