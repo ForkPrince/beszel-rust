@@ -172,6 +172,10 @@ impl SystemdManager {
             }) {
                 continue;
             }
+            let load = fields.next().unwrap_or("");
+            if load != "loaded" {
+                continue;
+            }
             let active = fields.next().unwrap_or("");
             let sub = fields.next().unwrap_or("");
             names.push((unit.to_string(), active.to_string(), sub.to_string()));
@@ -182,23 +186,13 @@ impl SystemdManager {
             return Vec::new();
         }
         let unit_list: Vec<String> = names.iter().map(|(u, _, _)| u.clone()).collect();
-        let mut show_args = vec!["show", "--no-pager", "--timestamp=unix"];
-        for prop in [
-            "Id",
-            "ActiveState",
-            "SubState",
-            "ActiveEnterTimestamp",
-            "MemoryCurrent",
-            "MemoryPeak",
-            "CPUUsageNSec",
-        ] {
-            show_args.push("--property");
-            let _ = prop;
-        }
-        // Build one command with property list and all units.
+        // --timestamp=unix renders ActiveEnterTimestamp as @<seconds>;
+        // without it the human-readable date never parses and every
+        // unit looks like it has never been active.
         let mut cmd_args: Vec<&str> = vec![
             "show",
             "--no-pager",
+            "--timestamp=unix",
             "--property=Id,ActiveState,SubState,ActiveEnterTimestamp,MemoryCurrent,MemoryPeak,CPUUsageNSec",
         ];
         for u in &unit_list {
@@ -224,6 +218,7 @@ impl SystemdManager {
                     .map(|v| v.trim())
                     .unwrap_or("");
                 let has_active = entered
+                    .trim_start_matches('@')
                     .parse::<u64>()
                     .map(|v| v != 0 && v != u64::MAX)
                     .unwrap_or(false);
@@ -306,13 +301,16 @@ impl SystemdManager {
 
     pub async fn details(&self, service_name: &str) -> Result<Value, String> {
         let unit = unit_name(service_name);
+        // Property set the hub frontend renders, matching the Go agent's
+        // dbus unit properties plus its service-property additions.
         let output = run_command(
             "systemctl",
             &[
                 "show",
                 &unit,
                 "--no-pager",
-                "--property=Id,LoadState,ActiveState,SubState,UnitFileState,Description,MainPID,ExecMainPID,TasksCurrent,TasksMax,MemoryCurrent,MemoryPeak,MemoryLimit,CPUUsageNSec,NRestarts,ExecMainStartTimestamp,Result",
+                "--timestamp=unix",
+                "--property=Id,Description,LoadState,ActiveState,SubState,UnitFileState,UnitFilePreset,FragmentPath,Documentation,Wants,Requires,RequiredBy,After,Before,Conflicts,ActiveEnterTimestamp,ActiveExitTimestamp,InactiveEnterTimestamp,InactiveExitTimestamp,MainPID,ExecMainPID,TasksCurrent,TasksMax,MemoryCurrent,MemoryPeak,MemoryLimit,CPUUsageNSec,NRestarts,ExecMainStartTimestamp,Result",
             ],
             Duration::from_millis(3000),
         )
@@ -321,11 +319,36 @@ impl SystemdManager {
         if !output.2 && output.0.trim().is_empty() {
             return Err(output.1.trim().to_string());
         }
+        const ARRAY_KEYS: [&str; 7] = [
+            "Documentation", "Wants", "Requires", "RequiredBy", "After", "Before", "Conflicts",
+        ];
         let mut map = Map::new();
         for line in output.0.lines() {
             let Some((k, v)) = line.split_once('=') else { continue };
             let v = v.trim();
-            let json_val = if let Ok(n) = v.parse::<u64>() {
+            // Go renames this one when adding service properties.
+            let key = if k == "ExecMainStartTimestamp" {
+                "ExecMainStartTimestampRealtime"
+            } else {
+                k
+            };
+            let json_val = if v.is_empty() && k.contains("Timestamp") {
+                Value::Number(0.into())
+            } else if v == "[not set]" || v == "infinity" {
+                // dbus reports MaxUint64, which Go maps to nil.
+                Value::Null
+            } else if let Some(secs) = v.strip_prefix('@') {
+                // dbus timestamps are microseconds since the epoch.
+                secs.parse::<u64>()
+                    .map(|s| Value::Number((s * 1_000_000).into()))
+                    .unwrap_or_else(|_| Value::String(v.to_string()))
+            } else if ARRAY_KEYS.contains(&k) {
+                Value::Array(
+                    v.split_whitespace()
+                        .map(|item| Value::String(item.to_string()))
+                        .collect(),
+                )
+            } else if let Ok(n) = v.parse::<u64>() {
                 if n == u64::MAX {
                     Value::Null
                 } else {
@@ -338,7 +361,7 @@ impl SystemdManager {
             } else {
                 Value::String(v.to_string())
             };
-            map.insert(k.to_string(), json_val);
+            map.insert(key.to_string(), json_val);
         }
         Ok(Value::Object(map))
     }
@@ -380,23 +403,34 @@ impl SystemdManager {
 }
 
 fn parse_show_blocks(output: &str) -> HashMap<String, HashMap<String, String>> {
+    // systemctl show prints one block per unit separated by a blank
+    // line, with properties in no guaranteed order (Id is not first),
+    // so collect each block before keying it by Id.
     let mut result: HashMap<String, HashMap<String, String>> = HashMap::new();
-    let mut current: Option<String> = None;
-    for line in output.lines() {
-        if let Some((k, v)) = line.split_once('=') {
-            let k = k.trim();
-            let v = v.trim();
-            if k == "Id" {
-                current = Some(v.to_string());
-                result.entry(v.to_string()).or_default();
+    for block in output.split("\n\n") {
+        let mut props: HashMap<String, String> = HashMap::new();
+        for line in block.lines() {
+            if let Some((k, v)) = line.split_once('=') {
+                props.insert(k.trim().to_string(), v.trim().to_string());
             }
-            if let Some(id) = &current {
-                result
-                    .entry(id.clone())
-                    .or_default()
-                    .insert(k.to_string(), v.to_string());
-            }
+        }
+        if let Some(id) = props.get("Id").cloned() {
+            result.insert(id, props);
         }
     }
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn show_blocks_keyed_by_id_regardless_of_order() {
+        let out = "MemoryCurrent=[not set]\nId=a.service\nActiveState=active\nActiveEnterTimestamp=@1798064216\n\nMemoryCurrent=1024\nId=b.service\nActiveState=inactive\nActiveEnterTimestamp=\n";
+        let blocks = parse_show_blocks(out);
+        assert_eq!(blocks["a.service"]["ActiveState"], "active");
+        assert_eq!(blocks["a.service"]["MemoryCurrent"], "[not set]");
+        assert_eq!(blocks["b.service"]["MemoryCurrent"], "1024");
+    }
 }
