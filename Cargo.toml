@@ -1,0 +1,49 @@
+[package]
+name = "beszel-agent"
+version = "0.21.2"
+edition = "2021"
+description = "Rust rewrite of the Beszel monitoring agent"
+license = "MIT"
+rust-version = "1.85"
+
+[[bin]]
+name = "beszel-agent"
+path = "src/main.rs"
+
+[lib]
+name = "beszel_agent"
+path = "src/lib.rs"
+
+[dependencies]
+tokio = { version = "1", features = ["full"] }
+tokio-tungstenite = { version = "0.30", features = ["rustls-tls-webpki-roots", "url"] }
+futures-util = "0.3"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+ciborium = "0.2"
+clap = { version = "4", features = ["derive"] }
+russh = { version = "0.66", default-features = false, features = ["ring", "key-rsa", "key-ecdsa", "cipher-aes-gcm", "cipher-aes-ctr", "cipher-aes-cbc", "kex-ecdh", "hash-sha1"] }
+ssh-key = { version = "0.7", features = ["ed25519", "rsa", "p256", "std"] }
+reqwest = { version = "0.13", default-features = false, features = ["json", "rustls", "http2", "stream"] }
+sha2 = "0.11"
+libc = "0.2"
+log = "0.4"
+env_logger = "0.11"
+regex = "1"
+rand = "0.9"
+base64 = "0.22"
+url = "2"
+rustls = "0.23"
+rustls-pemfile = "2"
+rustls-native-certs = "0.8"
+tokio-rustls = "0.26"
+getrandom = "0.4"
+
+[dev-dependencies]
+tempfile = "3"
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+strip = true

@@ -1,0 +1,304 @@
+use std::env;
+use std::net::IpAddr;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+/// Look up an environment variable with the `BESZEL_AGENT_` prefix first,
+/// falling back to the unprefixed key. Matches the Go agent's `utils.GetEnv`.
+pub fn get_env(key: &str) -> Option<String> {
+    env::var(format!("BESZEL_AGENT_{key}"))
+        .ok()
+        .or_else(|| env::var(key).ok())
+}
+
+pub fn env_bool(key: &str) -> bool {
+    get_env(key).map(|v| v == "true").unwrap_or(false)
+}
+
+/// Parse a Go-style duration string such as "30m", "1h", "2h30m", "500ms".
+/// Returns `None` on invalid input.
+pub fn parse_duration(input: &str) -> Option<Duration> {
+    let s = input.trim();
+    if s.is_empty() {
+        return None;
+    }
+    if s == "0" {
+        return Some(Duration::ZERO);
+    }
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    let mut total = 0.0f64;
+    let mut saw_unit = false;
+    let mut sign = 1.0f64;
+    if bytes.first() == Some(&b'-') {
+        sign = -1.0;
+        i = 1;
+    } else if bytes.first() == Some(&b'+') {
+        i = 1;
+    }
+    if i >= bytes.len() {
+        return None;
+    }
+    while i < bytes.len() {
+        let start = i;
+        while i < bytes.len() && (bytes[i].is_ascii_digit() || bytes[i] == b'.') {
+            i += 1;
+        }
+        if start == i {
+            return None;
+        }
+        let num: f64 = s[start..i].parse().ok()?;
+        let unit_start = i;
+        while i < bytes.len() && bytes[i].is_ascii_alphabetic() {
+            i += 1;
+        }
+        if unit_start == i {
+            return None;
+        }
+        let mult = match &s[unit_start..i] {
+            "ns" => 1e-9,
+            "us" | "µs" | "μs" => 1e-6,
+            "ms" => 1e-3,
+            "s" => 1.0,
+            "m" => 60.0,
+            "h" => 3600.0,
+            "d" => 86400.0,
+            _ => return None,
+        };
+        total += num * mult;
+        saw_unit = true;
+    }
+    if !saw_unit || !total.is_finite() {
+        return None;
+    }
+    let secs = total * sign;
+    if secs < 0.0 {
+        return None;
+    }
+    Some(Duration::from_secs_f64(secs))
+}
+
+pub fn round_two(value: f64) -> f64 {
+    (value * 100.0).round() / 100.0
+}
+
+pub fn bytes_to_gigabytes(bytes: u64) -> f64 {
+    round_two(bytes as f64 / 1_073_741_824.0)
+}
+
+pub fn bytes_to_megabytes(bytes: f64) -> f64 {
+    round_two(bytes / 1_048_576.0)
+}
+
+pub fn saturating_sub(value: u64, sub: u64) -> u64 {
+    value.saturating_sub(sub)
+}
+
+/// Locate or create a writable data directory, following the same preference
+/// order as the Go agent.
+pub fn get_data_dir(explicit: &[String]) -> Result<PathBuf, String> {
+    if !explicit.is_empty() {
+        return test_data_dirs(explicit.iter().map(PathBuf::from).collect());
+    }
+    let mut candidates = Vec::new();
+    if let Some(dir) = get_env("DATA_DIR") {
+        if !dir.is_empty() {
+            candidates.push(PathBuf::from(dir));
+        }
+    }
+    candidates.push(PathBuf::from("/var/lib/beszel-agent"));
+    if let Ok(home) = env::var("HOME") {
+        if !home.is_empty() {
+            candidates.push(Path::new(&home).join(".config").join("beszel"));
+        }
+    }
+    test_data_dirs(candidates)
+}
+
+fn test_data_dirs(paths: Vec<PathBuf>) -> Result<PathBuf, String> {
+    for path in &paths {
+        if is_valid_data_dir(path, false) {
+            return Ok(path.clone());
+        }
+    }
+    for path in &paths {
+        if path.exists() {
+            continue;
+        }
+        if std::fs::create_dir_all(path).is_err() {
+            continue;
+        }
+        if is_valid_data_dir(path, false) {
+            return Ok(path.clone());
+        }
+    }
+    Err("data directory not found".to_string())
+}
+
+fn is_valid_data_dir(path: &Path, create: bool) -> bool {
+    if !path.exists() {
+        if !create || std::fs::create_dir_all(path).is_err() {
+            return false;
+        }
+    }
+    if !path.is_dir() {
+        return false;
+    }
+    let probe = path.join(".write-test");
+    match std::fs::File::create(&probe) {
+        Ok(_) => {
+            let _ = std::fs::remove_file(probe);
+            true
+        }
+        Err(_) => false,
+    }
+}
+
+pub fn get_address(addr: &str) -> String {
+    let mut addr = addr.to_string();
+    if addr.is_empty() {
+        addr = get_env("LISTEN").unwrap_or_default();
+    }
+    if addr.is_empty() {
+        addr = get_env("PORT").unwrap_or_default();
+    }
+    if addr.is_empty() {
+        return ":45876".to_string();
+    }
+    if get_network(&addr) != "unix" && !addr.contains(':') {
+        addr = format!(":{addr}");
+    }
+    addr
+}
+
+pub fn get_network(addr: &str) -> String {
+    if let Some(network) = get_env("NETWORK") {
+        if !network.is_empty() {
+            return network;
+        }
+    }
+    if addr.starts_with('/') {
+        "unix".to_string()
+    } else {
+        "tcp".to_string()
+    }
+}
+
+pub fn get_token() -> Result<String, String> {
+    if let Some(token) = get_env("TOKEN") {
+        if !token.is_empty() {
+            return Ok(token);
+        }
+    }
+    let Some(file) = get_env("TOKEN_FILE").filter(|v| !v.is_empty()) else {
+        return Err("must set TOKEN or TOKEN_FILE".to_string());
+    };
+    let content = std::fs::read_to_string(&file).map_err(|e| e.to_string())?;
+    parse_token_file(&content, &file)
+}
+
+pub fn parse_token_file(contents: &str, path: &str) -> Result<String, String> {
+    let mut token = String::new();
+    for line in contents.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if !token.is_empty() {
+            return Err(format!("{path} must contain a single token"));
+        }
+        token = line.to_string();
+    }
+    Ok(token)
+}
+
+/// Header name/value pairs from HUB_HEADERS, e.g.
+/// `"CF-Access-Client-Id: abc, CF-Access-Client-Secret: def"`.
+pub fn get_hub_headers() -> Result<Vec<(String, String)>, String> {
+    let raw = get_env("HUB_HEADERS").unwrap_or_default();
+    if raw.trim().is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut headers = Vec::new();
+    let entries = raw
+        .split(|c| c == ',' || c == '\n' || c == '\r')
+        .filter(|s| !s.trim().is_empty());
+    for (i, entry) in entries.enumerate() {
+        let Some((name, value)) = entry.split_once(':') else {
+            return Err(format!(
+                "invalid HUB_HEADERS: entry {} is not a valid 'Name: value' pair",
+                i + 1
+            ));
+        };
+        let name = name.trim();
+        let value = value.trim();
+        if !valid_header_name(name) || value.contains(['\r', '\n', '\0']) {
+            return Err(format!(
+                "invalid HUB_HEADERS: entry {} is not a valid 'Name: value' pair",
+                i + 1
+            ));
+        }
+        headers.push((name.to_string(), value.to_string()));
+    }
+    Ok(headers)
+}
+
+fn valid_header_name(name: &str) -> bool {
+    !name.is_empty()
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b))
+}
+
+/// Resolve a host to its first IPv4 address when available, otherwise first
+/// address. Lightweight helper used by network monitors.
+pub fn resolve_host(host: &str, port: u16) -> Option<IpAddr> {
+    use std::net::ToSocketAddrs;
+    let addrs: Vec<_> = (host, port).to_socket_addrs().ok()?.collect();
+    addrs
+        .iter()
+        .find(|a| a.is_ipv4())
+        .or_else(|| addrs.first())
+        .map(|a| a.ip())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn durations_match_go_units() {
+        assert_eq!(parse_duration("15m"), Some(Duration::from_secs(900)));
+        assert_eq!(parse_duration("1h30m"), Some(Duration::from_secs(5400)));
+        assert_eq!(parse_duration("500ms"), Some(Duration::from_millis(500)));
+        assert_eq!(parse_duration("0"), Some(Duration::ZERO));
+        assert_eq!(parse_duration("bogus"), None);
+    }
+
+    #[test]
+    fn token_file_parsing() {
+        assert_eq!(parse_token_file("# c\n\nabc\n", "x").unwrap(), "abc");
+        assert!(parse_token_file("a\nb\n", "x").is_err());
+    }
+
+    #[test]
+    fn hub_headers_parsing() {
+        std::env::set_var("HUB_HEADERS", "CF-Id: abc, CF-Secret: def");
+        let headers = get_hub_headers().unwrap();
+        assert_eq!(headers.len(), 2);
+        assert_eq!(headers[0], ("CF-Id".into(), "abc".into()));
+        std::env::set_var("HUB_HEADERS", "broken");
+        assert!(get_hub_headers().is_err());
+        std::env::remove_var("HUB_HEADERS");
+    }
+
+    #[test]
+    fn address_defaults_and_prefixing() {
+        std::env::remove_var("LISTEN");
+        std::env::remove_var("PORT");
+        std::env::remove_var("NETWORK");
+        assert_eq!(get_address(""), ":45876");
+        assert_eq!(get_address("1234"), ":1234");
+        assert_eq!(get_address("/tmp/agent.sock"), "/tmp/agent.sock");
+    }
+}

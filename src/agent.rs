@@ -1,0 +1,545 @@
+//! Runtime agent state, data collection orchestration and request handlers.
+
+use crate::config::{bytes_to_gigabytes, get_env, round_two};
+use crate::fingerprint::get_fingerprint;
+use crate::monitoring::cpu::CpuCollector;
+use crate::monitoring::disk::DiskCollector;
+use crate::monitoring::docker::DockerManager;
+use crate::monitoring::memory::MemoryCollector;
+use crate::monitoring::monitors::{sync_response_value, MonitorManager};
+use crate::monitoring::network::NetworkCollector;
+use crate::monitoring::packages::PackageUpdatesManager;
+use crate::monitoring::sensors::SensorCollector;
+use crate::monitoring::smart::SmartManager;
+use crate::monitoring::storage::{btrfs_mount_id, StoragePoolManager};
+use crate::monitoring::systemd::SystemdManager;
+use crate::monitoring::{system, NameFilter};
+use crate::wire::{
+    CombinedData, DataRequestOptions, Details, FsStats, Info, MonitorResult,
+    MonitorSyncRequest, PackageUpdates, ResponsePayload, Stats, ACTION_CHECK_FINGERPRINT,
+    ACTION_GET_CONTAINER_INFO, ACTION_GET_CONTAINER_LOGS, ACTION_GET_DATA,
+    ACTION_GET_PACKAGE_UPDATES, ACTION_GET_SMART_DATA, ACTION_GET_SYSTEMD_INFO,
+    ACTION_GET_SYSTEMD_LOGS, ACTION_GET_ZFS_DATA, ACTION_SYNC_NETWORK_MONITORS,
+    CACHE_TIME_DEFAULT,
+};
+use crate::VERSION;
+use ciborium::Value;
+use ssh_key::PublicKey;
+use std::collections::{BTreeMap, HashMap};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use tokio::sync::Mutex;
+
+const SYSTEMD_REFRESH_INTERVAL: Duration = Duration::from_secs(10 * 60);
+
+struct CacheEntry {
+    data: CombinedData,
+    last_update: Instant,
+}
+
+struct AgentInner {
+    details: Details,
+    info: Info,
+    details_dirty: bool,
+    last_systemd_refresh: Instant,
+    cpu: CpuCollector,
+    people: MemoryCollector,
+    disk: DiskCollector,
+    network: NetworkCollector,
+    sensors: SensorCollector,
+    docker: DockerManager,
+    systemd: Option<SystemdManager>,
+    smart: Option<SmartManager>,
+    storage: StoragePoolManager,
+    packages: Option<PackageUpdatesManager>,
+    cache: HashMap<u16, CacheEntry>,
+}
+
+/// The running agent. Safe to share across WebSocket and SSH tasks.
+pub struct Agent {
+    pub data_dir: String,
+    pub keys: Vec<PublicKey>,
+    pub force_use_cgroup: bool,
+    pub fingerprint: String,
+    pub hostname: String,
+    pub monitor_manager: Arc<MonitorManager>,
+    /// SSH listen address, used to report the port during universal-token setup.
+    pub server_addr: std::sync::Mutex<String>,
+    inner: Mutex<AgentInner>,
+    last_hub_request_ns: AtomicI64,
+}
+
+impl Agent {
+    pub async fn new(data_dir: Option<String>, keys: Vec<PublicKey>) -> Self {
+        let resolved_dir = match data_dir {
+            Some(dir) => dir,
+            None => crate::config::get_data_dir(&[])
+                .map(|p| p.to_string_lossy().to_string())
+                .unwrap_or_default(),
+        };
+
+        let force_use_cgroup = get_env("USE_CGROUP")
+            .map(|v| v == "true")
+            .unwrap_or(false);
+        let mem_calc = get_env("MEM_CALC").unwrap_or_default();
+
+        let mut docker = DockerManager::new();
+        let mut details = system::collect_details(force_use_cgroup);
+        let hostname = details.hostname.clone();
+
+        // Docker's /info may override the OS/kernel/CPU/memory reported by the host.
+        let (podman, host_os, host_kernel, host_ncpu, host_memtotal) =
+            docker.refresh_host().await;
+        details.podman = podman;
+        if !host_os.is_empty() {
+            details.os_name = host_os;
+        }
+        if !host_kernel.is_empty() {
+            details.kernel = host_kernel;
+        }
+        if host_ncpu > 0 {
+            details.threads = host_ncpu;
+        }
+        if let Some(count) = crate::monitoring::cpu::container_cpu_count(force_use_cgroup) {
+            if count > 0 {
+                details.threads = count as i64;
+            }
+        }
+        if details.threads > 0 && details.threads < details.cores {
+            details.cores = details.threads;
+        }
+        if host_memtotal > 0 && details.memory_total == 0 {
+            details.memory_total = host_memtotal;
+        }
+
+        let mut info = system::base_info(VERSION);
+        info.hostname = details.hostname.clone();
+        info.kernel_version = details.kernel.clone();
+        info.cores = details.cores;
+        info.threads = details.threads;
+        info.cpu_model = details.cpu_model.clone();
+        info.os = details.os;
+        info.podman = details.podman;
+
+        let systemd = SystemdManager::new().await;
+        if let Some(manager) = &systemd {
+            info.systemd_logs = manager.logs_enabled;
+        }
+        let smart = Some(SmartManager::default());
+        let packages = PackageUpdatesManager::new(&resolved_dir);
+
+        let mut inner = AgentInner {
+            details,
+            info,
+            details_dirty: false,
+            last_systemd_refresh: Instant::now(),
+            cpu: CpuCollector::new(force_use_cgroup),
+            people: MemoryCollector::new(&mem_calc, force_use_cgroup),
+            disk: DiskCollector::new(),
+            network: NetworkCollector::new(),
+            sensors: SensorCollector::new(),
+            docker,
+            systemd,
+            smart,
+            storage: StoragePoolManager::new(),
+            packages,
+            cache: HashMap::new(),
+        };
+        // Collect the initial memory total/snapshot so the details payload is
+        // accurate before the first hub request.
+        if let Some(metrics) = inner.people.collect() {
+            if inner.details.memory_total != metrics.total {
+                inner.details.memory_total = metrics.total;
+                inner.details_dirty = true;
+            }
+        }
+
+        let fingerprint = get_fingerprint(
+            &resolved_dir,
+            &inner.details.hostname,
+            &inner.details.cpu_model,
+        );
+
+        Self {
+            data_dir: resolved_dir,
+            keys,
+            force_use_cgroup,
+            fingerprint,
+            hostname,
+            monitor_manager: Arc::new(MonitorManager::new()),
+            server_addr: std::sync::Mutex::new(String::new()),
+            inner: Mutex::new(inner),
+            last_hub_request_ns: AtomicI64::new(0),
+        }
+    }
+
+    pub fn server_addr(&self) -> String {
+        self.server_addr.lock().unwrap().clone()
+    }
+
+    pub fn set_server_addr(&self, addr: String) {
+        *self.server_addr.lock().unwrap() = addr;
+    }
+
+    pub fn mark_hub_request(&self) {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos() as i64)
+            .unwrap_or(0);
+        self.last_hub_request_ns.store(now, Ordering::SeqCst);
+        self.monitor_manager.mark_hub_request();
+    }
+
+    pub fn hub_idle_for(&self, duration: Duration) -> bool {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos() as i64)
+            .unwrap_or(0);
+        now.saturating_sub(self.last_hub_request_ns.load(Ordering::SeqCst))
+            >= duration.as_nanos() as i64
+    }
+
+    pub async fn force_systemd_refresh(&self) {
+        let mut inner = self.inner.lock().await;
+        if let Some(manager) = inner.systemd.as_mut() {
+            manager.collect().await;
+            inner.last_systemd_refresh = Instant::now();
+        }
+    }
+
+    /// Handle a decoded hub request and return the payload to encode.
+    pub async fn handle_request(
+        &self,
+        action: u8,
+        data: &Value,
+        connection_type: u8,
+    ) -> Result<ResponsePayload, String> {
+        match action {
+            ACTION_GET_DATA => {
+                let options = DataRequestOptions::from_value(data);
+                self.mark_hub_request();
+                let mut result = self.gather_stats(options).await;
+                result.info.connection_type = connection_type;
+                Ok(ResponsePayload::SystemData(result))
+            }
+            ACTION_CHECK_FINGERPRINT => Err("unsupported action".to_string()),
+            ACTION_GET_CONTAINER_LOGS => {
+                let Some(container_id) = crate::wire::request_container_id(data) else {
+                    return Ok(ResponsePayload::Text(String::new()));
+                };
+                let mut inner = self.inner.lock().await;
+                match inner.docker.get_logs(&container_id).await {
+                    Ok(logs) => Ok(ResponsePayload::Text(logs)),
+                    Err(e) => Err(e),
+                }
+            }
+            ACTION_GET_CONTAINER_INFO => {
+                let Some(container_id) = crate::wire::request_container_id(data) else {
+                    return Ok(ResponsePayload::Text(String::new()));
+                };
+                let mut inner = self.inner.lock().await;
+                match inner.docker.get_info(&container_id).await {
+                    Ok(info) => Ok(ResponsePayload::Text(info)),
+                    Err(e) => Err(e),
+                }
+            }
+            ACTION_GET_SMART_DATA => {
+                let mut inner = self.inner.lock().await;
+                let Some(manager) = inner.smart.as_mut() else {
+                    return Ok(ResponsePayload::SmartData {
+                        data: BTreeMap::new(),
+                        complete: false,
+                    });
+                };
+                let (complete, result) = manager.refresh().await;
+                if let Err(err) = result {
+                    log::debug!("smart refresh failed: {err}");
+                }
+                Ok(ResponsePayload::SmartData {
+                    data: manager.current_data(),
+                    complete,
+                })
+            }
+            ACTION_GET_SYSTEMD_INFO => {
+                let inner = self.inner.lock().await;
+                let Some(manager) = inner.systemd.as_ref() else {
+                    return Err("unsupported operation".to_string());
+                };
+                let service_name =
+                    crate::wire::request_service_name(data).unwrap_or_default();
+                if service_name.is_empty() {
+                    return Err("service name is required".to_string());
+                }
+                let value = manager.details(&service_name).await?;
+                Ok(ResponsePayload::ServiceInfo(json_to_cbor(&value)))
+            }
+            ACTION_GET_SYSTEMD_LOGS => {
+                let inner = self.inner.lock().await;
+                let Some(manager) = inner.systemd.as_ref() else {
+                    return Err("unsupported operation".to_string());
+                };
+                let service_name =
+                    crate::wire::request_service_name(data).unwrap_or_default();
+                if service_name.is_empty() {
+                    return Err("service name is required".to_string());
+                }
+                let logs = manager.logs(&service_name).await?;
+                Ok(ResponsePayload::Text(logs))
+            }
+            ACTION_GET_ZFS_DATA => {
+                let force = crate::wire::request_zfs_force(data);
+                let mut inner = self.inner.lock().await;
+                let detail = inner.storage.get_detail(force).await;
+                Ok(ResponsePayload::Generic(detail.to_value()))
+            }
+            ACTION_SYNC_NETWORK_MONITORS => {
+                let request = MonitorSyncRequest::from_value(data);
+                let result = self.monitor_manager.handle_sync_request(&request).await?;
+                Ok(ResponsePayload::Generic(sync_response_value(result)))
+            }
+            ACTION_GET_PACKAGE_UPDATES => {
+                let inner = self.inner.lock().await;
+                let updates = match &inner.packages {
+                    Some(manager) => manager.list().await,
+                    None => PackageUpdates::default(),
+                };
+                Ok(ResponsePayload::Generic(updates.to_value()))
+            }
+            other => Err(format!("unknown action: {other}")),
+        }
+    }
+
+    /// Snapshot details for the fingerprint response's universal-token flow.
+    pub async fn details_hostname(&self) -> String {
+        let inner = self.inner.lock().await;
+        inner.details.hostname.clone()
+    }
+
+    async fn gather_stats(&self, options: DataRequestOptions) -> CombinedData {
+        let mut inner = self.inner.lock().await;
+        let cache_time_ms = options.cache_time_ms;
+
+        if let Some(entry) = inner.cache.get(&cache_time_ms) {
+            let fresh = entry.last_update.elapsed() < Duration::from_millis(cache_time_ms as u64 / 2);
+            if fresh {
+                log::debug!("Cached data: cacheTimeMs={cache_time_ms}");
+                return entry.data.clone();
+            }
+        }
+
+        let mut data = CombinedData {
+            stats: Stats::default(),
+            info: inner.info.clone(),
+            ..Default::default()
+        };
+
+        // Sensors (temperature, fans, battery) and CPU/memory/disk/network are
+        // synchronous reads. Storage and containers are async.
+        let sensor_result = inner.sensors.collect();
+        data.stats.temperatures = sensor_result.temperatures.clone();
+        data.stats.fans = sensor_result.fans.clone();
+        data.stats.battery = sensor_result.battery;
+        data.stats.batteries = sensor_result.batteries.clone();
+
+        let cpu_metrics = inner.cpu.collect(cache_time_ms);
+        data.stats.cpu = round_two(cpu_metrics.total);
+        data.stats.cpu_breakdown = CpuCollector::cpu_breakdown(&cpu_metrics);
+        if !cpu_metrics.from_cgroup {
+            data.stats.cpu_cores_usage = inner.cpu.per_core_usage(cache_time_ms);
+        }
+        data.stats.load_avg = read_load_avg();
+
+        if let Some(memory) = inner.people.collect() {
+            data.stats.mem_bytes = [
+                memory.total,
+                memory.used,
+                memory.cache_buff,
+                memory.arc,
+            ];
+            data.stats.mem = bytes_to_gigabytes(memory.total);
+            data.stats.mem_used = bytes_to_gigabytes(memory.used);
+            data.stats.mem_buff_cache = bytes_to_gigabytes(memory.cache_buff);
+            data.stats.mem_zfs_arc = bytes_to_gigabytes(memory.arc);
+            data.stats.mem_pct = memory.mem_pct;
+            data.stats.swap_bytes = [memory.swap_total, memory.swap_used];
+            data.stats.swap = bytes_to_gigabytes(memory.swap_total);
+            data.stats.swap_used = bytes_to_gigabytes(memory.swap_used);
+            if inner.details.memory_total != memory.total {
+                inner.details.memory_total = memory.total;
+                inner.details_dirty = true;
+            }
+        }
+
+        let disk_result = inner.disk.collect(cache_time_ms);
+        data.stats.disk_total = disk_result.root_total_gb;
+        data.stats.disk_used = disk_result.root_used_gb;
+        data.stats.disk_pct = round_two(disk_result.root_pct);
+        data.stats.disk_io = disk_result.disk_io;
+        data.stats.disk_io_total = disk_result.disk_io_total;
+        data.stats.disk_io_stats = disk_result.disk_io_stats;
+        data.stats.extra_fs = disk_result.extra.clone();
+
+        inner.storage.update(&mut data.stats).await;
+        let filesystems: Vec<(String, String)> = disk_result
+            .extra
+            .iter()
+            .map(|(key, fs)| (key.clone(), fs.mountpoint.clone()))
+            .collect();
+        inner
+            .storage
+            .mark_duplicate_charts(&mut data.stats, &filesystems, btrfs_mount_id);
+
+        let network_result = inner.network.collect(cache_time_ms);
+        data.stats.bandwidth = network_result.bandwidth;
+        data.stats.network_interfaces = network_result.interfaces.clone();
+        data.stats.wifi = network_result.wifi_signals.clone();
+        if cache_time_ms == CACHE_TIME_DEFAULT {
+            inner.info.wifi = network_result.wifi.clone();
+        }
+        data.info.wifi = inner.info.wifi.clone();
+
+        if let Some(containers) = Some(inner.docker.collect(cache_time_ms).await) {
+            data.containers = containers;
+        }
+
+        let monitor_results: HashMap<String, MonitorResult> =
+            self.monitor_manager.get_results(cache_time_ms).await;
+        data.monitors = monitor_results.into_iter().collect();
+
+        if cache_time_ms == CACHE_TIME_DEFAULT {
+            let should_collect = inner
+                .systemd
+                .as_ref()
+                .map(|m| {
+                    !m.fresh()
+                        && inner.last_systemd_refresh.elapsed() >= SYSTEMD_REFRESH_INTERVAL
+                })
+                .unwrap_or(false);
+            if should_collect {
+                if let Some(manager) = inner.systemd.as_mut() {
+                    manager.collect().await;
+                }
+                inner.last_systemd_refresh = Instant::now();
+            }
+            if let Some(manager) = inner.systemd.as_mut() {
+                let total = manager.count();
+                let failed = manager.failed_count();
+                if manager.fresh() {
+                    let services = manager.services_snapshot();
+                    let empty = services.is_empty();
+                    data.systemd_services = services;
+                    data.systemd_services_updated = true;
+                    if empty {
+                        data.info.services = vec![0, 0];
+                    } else {
+                        data.info.services = vec![total, failed];
+                    }
+                } else if total > 0 {
+                    data.info.services = vec![total, failed];
+                }
+            }
+        }
+
+        if let Some(packages) = inner.packages.as_ref() {
+            data.info.package_updates = packages.get_counts().await;
+        }
+
+        // Build Info from the freshly collected stats.
+        system::update_info_from_stats(
+            &mut data.info,
+            &data.stats,
+            &inner.details,
+            sensor_result.dashboard_temp,
+        );
+        data.info.threads = inner.details.threads;
+        data.info.wifi = inner.info.wifi.clone();
+        data.info.systemd_logs = inner
+            .systemd
+            .as_ref()
+            .map(|m| m.logs_enabled)
+            .unwrap_or(false);
+        data.info.root_disk_name = if disk_result.root_name.is_empty() {
+            String::new()
+        } else {
+            disk_result.root_name.clone()
+        };
+
+        // Extra filesystem percentages and custom root name.
+        data.stats.extra_fs = disk_result.extra.clone();
+        data.info.extra_fs_pct = BTreeMap::new();
+        for (key, stats) in &data.stats.extra_fs {
+            if stats.disk_total > 0.0 {
+                data.info.extra_fs_pct.insert(
+                    key.clone(),
+                    round_two(stats.disk_used / stats.disk_total * 100.0),
+                );
+            }
+        }
+
+        // Refresh dynamic info fields that are retained across responses.
+        inner.info = data.info.clone();
+
+        inner.cache.insert(
+            cache_time_ms,
+            CacheEntry {
+                data: data.clone(),
+                last_update: Instant::now(),
+            },
+        );
+
+        let should_attach = cache_time_ms == CACHE_TIME_DEFAULT
+            && (options.include_details || inner.details_dirty);
+        if should_attach {
+            data.details = Some(inner.details.clone());
+            inner.details_dirty = false;
+        }
+
+        data
+    }
+
+    pub fn stop(&self) {
+        self.monitor_manager.stop();
+        let _ = crate::health::cleanup();
+    }
+}
+
+fn read_load_avg() -> [f64; 3] {
+    let mut out = [0.0; 3];
+    if let Ok(content) = std::fs::read_to_string("/proc/loadavg") {
+        for (i, part) in content.split_whitespace().take(3).enumerate() {
+            if let Ok(v) = part.parse::<f64>() {
+                out[i] = round_two(v);
+            }
+        }
+    }
+    out
+}
+
+fn json_to_cbor(value: &serde_json::Value) -> Value {
+    match value {
+        serde_json::Value::Null => Value::Null,
+        serde_json::Value::Bool(b) => Value::Bool(*b),
+        serde_json::Value::Number(n) => {
+            if let Some(i) = n.as_i64() {
+                Value::Integer(i.into())
+            } else if let Some(u) = n.as_u64() {
+                Value::Integer(u.into())
+            } else {
+                Value::Float(n.as_f64().unwrap_or(0.0))
+            }
+        }
+        serde_json::Value::String(s) => Value::Text(s.clone()),
+        serde_json::Value::Array(items) => Value::Array(items.iter().map(json_to_cbor).collect()),
+        serde_json::Value::Object(map) => Value::Map(
+            map.iter()
+                .map(|(k, v)| (Value::Text(k.clone()), json_to_cbor(v)))
+                .collect(),
+        ),
+    }
+}
+
+// Keep imports used only in some cfg configurations.
+#[allow(dead_code)]
+fn _keep_types(_: Option<&NameFilter>, _: Option<&FsStats>, _: Option<&PathBuf>) {}

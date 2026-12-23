@@ -1,0 +1,372 @@
+use crate::config::{get_env, round_two};
+use crate::monitoring::NameFilter;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+
+fn scale_temperature(temp: f64) -> f64 {
+    if temp > 1.0 {
+        return temp;
+    }
+    let scaled100 = temp * 100.0;
+    let scaled1000 = temp * 1000.0;
+    if (15.0..=95.0).contains(&scaled100) {
+        scaled100
+    } else if (15.0..=95.0).contains(&scaled1000) {
+        scaled1000
+    } else {
+        scaled100
+    }
+}
+
+fn is_gpu_key(key: &str) -> bool {
+    let k = key.trim().to_ascii_lowercase();
+    ["xe", "i915", "amdgpu", "radeon", "nvidia", "nouveau"]
+        .iter()
+        .any(|chip| k == *chip || k.starts_with(&format!("{chip}_")))
+}
+
+fn is_gpu_chip(chip: &str) -> bool {
+    let c = chip.trim().to_ascii_lowercase();
+    matches!(c.as_str(), "xe" | "i915" | "amdgpu" | "radeon" | "nvidia" | "nouveau")
+}
+
+fn read_trim(path: &Path) -> String {
+    fs::read_to_string(path)
+        .map(|s| s.trim().to_string())
+        .unwrap_or_default()
+}
+
+fn sys_root() -> PathBuf {
+    match get_env("SYS_SENSORS") {
+        Some(v) if !v.is_empty() => PathBuf::from(v),
+        _ => PathBuf::from("/sys"),
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct SensorResult {
+    pub temperatures: BTreeMap<String, f64>,
+    pub fans: BTreeMap<String, u16>,
+    pub dashboard_temp: f64,
+    pub battery: [u8; 2],
+    pub batteries: BTreeMap<String, u8>,
+}
+
+#[derive(Clone, Debug)]
+struct TempReading {
+    key: String,
+    value: f64,
+}
+
+fn read_temperatures(root: &Path) -> Vec<TempReading> {
+    let hwmon_dir = root.join("class/hwmon");
+    let mut readings = Vec::new();
+    let Ok(entries) = fs::read_dir(&hwmon_dir) else {
+        return readings;
+    };
+    let mut chips: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+    chips.sort();
+    for chip_dir in chips {
+        let chip_name = {
+            let n = read_trim(&chip_dir.join("name"));
+            if n.is_empty() {
+                chip_dir
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("")
+                    .to_string()
+            } else {
+                n
+            }
+        };
+        let Ok(files) = fs::read_dir(&chip_dir) else {
+            continue;
+        };
+        let mut inputs: Vec<PathBuf> = files
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .map(|n| n.starts_with("temp") && n.ends_with("_input"))
+                    .unwrap_or(false)
+            })
+            .collect();
+        inputs.sort();
+        for input in inputs {
+            let Some(fname) = input.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            let Ok(raw) = fs::read_to_string(&input) else {
+                continue;
+            };
+            let Ok(mut value) = raw.trim().parse::<f64>() else {
+                continue;
+            };
+            value /= 1000.0;
+            if value > 0.0 && value < 1.0 {
+                value = scale_temperature(value);
+            }
+            let base = fname.trim_end_matches("_input");
+            let label = read_trim(&chip_dir.join(format!("{base}_label")));
+            let key = if !label.is_empty() {
+                format!("{chip_name}_{label}")
+            } else {
+                format!("{chip_name}_{base}")
+            };
+            readings.push(TempReading { key, value });
+        }
+    }
+    readings
+}
+
+fn read_fans(root: &Path) -> Vec<(String, String, u16)> {
+    let hwmon_dir = root.join("class/hwmon");
+    let Ok(entries) = fs::read_dir(&hwmon_dir) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    let mut chips: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+    chips.sort();
+    for chip_dir in chips {
+        let mut sensor_dir = chip_dir.clone();
+        let glob_inputs = |dir: &Path| -> Vec<PathBuf> {
+            let mut v = Vec::new();
+            if let Ok(rd) = fs::read_dir(dir) {
+                for e in rd.flatten() {
+                    let p = e.path();
+                    if let Some(n) = p.file_name().and_then(|n| n.to_str()) {
+                        if n.starts_with("fan") && n.ends_with("_input") {
+                            v.push(p);
+                        }
+                    }
+                }
+            }
+            v.sort();
+            v
+        };
+        let mut inputs = glob_inputs(&sensor_dir);
+        if inputs.is_empty() {
+            let device = chip_dir.join("device");
+            let di = glob_inputs(&device);
+            if !di.is_empty() {
+                sensor_dir = device;
+                inputs = di;
+            }
+        }
+        let mut chip_name = read_trim(&sensor_dir.join("name"));
+        if chip_name.is_empty() {
+            chip_name = read_trim(&chip_dir.join("name"));
+        }
+        if chip_name.is_empty() {
+            chip_name = chip_dir
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("")
+                .to_string();
+        }
+        for input in inputs {
+            let Some(fname) = input.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            let base = fname.trim_end_matches("_input");
+            let label = read_trim(&sensor_dir.join(format!("{base}_label")));
+            let key = if !label.is_empty() {
+                format!("{chip_name}_{label}")
+            } else {
+                format!("{chip_name}_{base}")
+            };
+            if let Ok(raw) = fs::read_to_string(&input) {
+                if let Ok(rpm) = raw.trim().parse::<i64>() {
+                    if rpm >= 0 && rpm <= u16::MAX as i64 {
+                        out.push((key, chip_name.clone(), rpm as u16));
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+fn parse_battery_state(status: &str) -> u8 {
+    match status.trim() {
+        "Empty" => 1,
+        "Full" => 2,
+        "Charging" => 3,
+        "Discharging" => 4,
+        "Not charging" => 5,
+        _ => 0,
+    }
+}
+
+#[derive(Clone, Debug)]
+struct BatteryDevice {
+    name: String,
+    percent: u8,
+    state: u8,
+    full_capacity: Option<u64>,
+    system: bool,
+}
+
+fn collect_batteries() -> (BTreeMap<String, u8>, [u8; 2]) {
+    let mut devices = Vec::new();
+    let Ok(entries) = fs::read_dir("/sys/class/power_supply") else {
+        return (BTreeMap::new(), [0, 0]);
+    };
+    let mut dirs: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+    dirs.sort();
+    for path in dirs {
+        if read_trim(&path.join("type")) != "Battery" {
+            continue;
+        }
+        let cap_str = read_trim(&path.join("capacity"));
+        let Ok(cap) = cap_str.parse::<i64>() else {
+            continue;
+        };
+        let cap = cap.clamp(0, 100) as u8;
+        let mut name = read_trim(&path.join("model_name"));
+        if name.is_empty() {
+            name = read_trim(&path.join("model"));
+        }
+        if name.is_empty() {
+            name = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("")
+                .to_string();
+        }
+        let state = parse_battery_state(&read_trim(&path.join("status")));
+        let scope = read_trim(&path.join("scope"));
+        let mut full_capacity = None;
+        for fname in ["charge_full", "energy_full"] {
+            if let Ok(v) = read_trim(&path.join(fname)).parse::<u64>() {
+                if v > 0 {
+                    full_capacity = Some(v);
+                    break;
+                }
+            }
+        }
+        devices.push(BatteryDevice {
+            name,
+            percent: cap,
+            state,
+            full_capacity,
+            system: scope != "Device",
+        });
+    }
+    if devices.is_empty() {
+        return (BTreeMap::new(), [0, 0]);
+    }
+    let mut counts: HashMap<String, usize> = HashMap::new();
+    for (i, d) in devices.iter_mut().enumerate() {
+        let mut name: String = d
+            .name
+            .chars()
+            .filter(|c| !c.is_control())
+            .collect::<String>()
+            .trim()
+            .to_string();
+        if name.is_empty() {
+            name = format!("Battery {}", i + 1);
+        }
+        let c = counts.entry(name.clone()).or_insert(0);
+        *c += 1;
+        if *c > 1 {
+            name = format!("{name} ({})", *c);
+        }
+        d.name = name;
+    }
+    let mut map = BTreeMap::new();
+    for d in &devices {
+        map.insert(d.name.clone(), d.percent);
+    }
+    let mut ordered = devices.clone();
+    ordered.sort_by(|a, b| {
+        b.full_capacity
+            .is_some()
+            .cmp(&a.full_capacity.is_some())
+            .then_with(|| b.full_capacity.cmp(&a.full_capacity))
+            .then_with(|| b.system.cmp(&a.system))
+            .then_with(|| a.name.cmp(&b.name))
+    });
+    let primary = &ordered[0];
+    (map, [primary.percent, primary.state])
+}
+
+pub struct SensorCollector {
+    sensors_filter: NameFilter,
+    skip_collection: bool,
+    primary_sensor: String,
+    skip_gpu: bool,
+    skip_fans: bool,
+    fan_filter: NameFilter,
+}
+
+impl SensorCollector {
+    pub fn new() -> Self {
+        let (sensors_env, sensors_set) = match get_env("SENSORS") {
+            Some(v) => (v, true),
+            None => (String::new(), false),
+        };
+        let (fan_env, fan_set) = match get_env("FAN_SENSORS") {
+            Some(v) => (v, true),
+            None => (String::new(), false),
+        };
+        Self {
+            sensors_filter: NameFilter::parse(&sensors_env),
+            skip_collection: sensors_set && sensors_env.is_empty(),
+            primary_sensor: get_env("PRIMARY_SENSOR").unwrap_or_default(),
+            skip_gpu: get_env("SKIP_GPU").map(|v| v == "true").unwrap_or(false),
+            skip_fans: fan_set && fan_env.is_empty(),
+            fan_filter: NameFilter::parse(&fan_env),
+        }
+    }
+
+    pub fn collect(&self) -> SensorResult {
+        let mut result = SensorResult::default();
+        if !self.skip_collection {
+            let root = sys_root();
+            let readings = read_temperatures(&root);
+            let mut claimed: HashSet<String> = HashSet::new();
+            for (i, reading) in readings.into_iter().enumerate() {
+                let mut name = reading.key;
+                if claimed.contains(&name) {
+                    name = format!("{name}_{i}");
+                }
+                claimed.insert(name.clone());
+                if reading.value <= 0.0 || reading.value >= 200.0 {
+                    continue;
+                }
+                if !self.sensors_filter.allows(&name) {
+                    continue;
+                }
+                if self.skip_gpu && is_gpu_key(&name) {
+                    continue;
+                }
+                if self.primary_sensor.is_empty() {
+                    result.dashboard_temp = result.dashboard_temp.max(reading.value);
+                } else if self.primary_sensor == name {
+                    result.dashboard_temp = reading.value;
+                }
+                result.temperatures.insert(name, round_two(reading.value));
+            }
+        }
+        if !self.skip_fans {
+            let root = sys_root();
+            for (key, chip, rpm) in read_fans(&root) {
+                if self.skip_gpu && is_gpu_chip(&chip) {
+                    continue;
+                }
+                if !self.fan_filter.allows(&key) {
+                    continue;
+                }
+                result.fans.insert(key, rpm);
+            }
+        }
+        let (batteries, battery) = collect_batteries();
+        result.battery = battery;
+        result.batteries = batteries;
+        result
+    }
+}

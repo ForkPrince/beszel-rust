@@ -1,0 +1,131 @@
+//! Host metric collectors for Linux.
+
+pub mod cpu;
+pub mod disk;
+pub mod docker;
+pub mod memory;
+pub mod monitors;
+pub mod network;
+pub mod packages;
+pub mod sensors;
+pub mod smart;
+pub mod storage;
+pub mod system;
+pub mod systemd;
+
+use std::time::Duration;
+
+/// Run a command with a timeout, returning captured output and success status.
+pub async fn run_command(
+    program: &str,
+    args: &[&str],
+    timeout: Duration,
+) -> Result<(String, String, bool), std::io::Error> {
+    use tokio::process::Command;
+    let child = Command::new(program)
+        .args(args)
+        .env("LC_ALL", "C")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .output();
+    match tokio::time::timeout(timeout, child).await {
+        Ok(Ok(output)) => Ok((
+            String::from_utf8_lossy(&output.stdout).to_string(),
+            String::from_utf8_lossy(&output.stderr).to_string(),
+            output.status.success(),
+        )),
+        Ok(Err(e)) => Err(e),
+        Err(_) => Err(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            "command timed out",
+        )),
+    }
+}
+
+/// Basic glob matcher supporting `*` and `?`, matching Go's `path.Match` usage
+/// for sensor/NIC filters.
+pub fn wildcard_match(pattern: &str, value: &str) -> bool {
+    let p: Vec<char> = pattern.chars().collect();
+    let v: Vec<char> = value.chars().collect();
+    fn go(p: &[char], v: &[char]) -> bool {
+        if p.is_empty() {
+            return v.is_empty();
+        }
+        match p[0] {
+            '*' => {
+                if go(&p[1..], v) {
+                    return true;
+                }
+                !v.is_empty() && go(p, &v[1..])
+            }
+            '?' => !v.is_empty() && go(&p[1..], &v[1..]),
+            c => !v.is_empty() && v[0] == c && go(&p[1..], &v[1..]),
+        }
+    }
+    go(&p, &v)
+}
+
+/// Comma-separated include/exclude filter used by `SENSORS`, `FAN_SENSORS`, and
+/// `NICS`. Leading `-` makes it a blacklist; `*` and `?` wildcards work.
+#[derive(Clone, Debug, Default)]
+pub struct NameFilter {
+    entries: Vec<String>,
+    is_blacklist: bool,
+    has_wildcards: bool,
+    empty_allows: bool,
+}
+
+impl NameFilter {
+    pub fn parse(raw: &str) -> Self {
+        let mut value = raw;
+        let mut filter = Self {
+            empty_allows: true,
+            ..Default::default()
+        };
+        if let Some(rest) = value.strip_prefix('-') {
+            filter.is_blacklist = true;
+            value = rest;
+        }
+        for item in value.split(',') {
+            let item = item.trim();
+            if !item.is_empty() {
+                if item.contains('*') || item.contains('?') {
+                    filter.has_wildcards = true;
+                }
+                filter.entries.push(item.to_string());
+            }
+        }
+        filter
+    }
+
+    /// NIC filter semantics: an empty whitelist selects no NICs, while an
+    /// empty blacklist selects all NICs.
+    pub fn parse_nic(raw: &str) -> Self {
+        let mut filter = Self::parse(raw);
+        filter.empty_allows = filter.is_blacklist;
+        filter
+    }
+
+    pub fn is_blacklist_mode(&self) -> bool {
+        self.is_blacklist
+    }
+
+    pub fn allows(&self, name: &str) -> bool {
+        if self.entries.is_empty() {
+            return self.empty_allows;
+        }
+        if self.entries.iter().any(|e| e == name) {
+            return !self.is_blacklist;
+        }
+        if !self.has_wildcards {
+            return self.is_blacklist;
+        }
+        for pattern in &self.entries {
+            if (pattern.contains('*') || pattern.contains('?')) && wildcard_match(pattern, name) {
+                return !self.is_blacklist;
+            }
+        }
+        self.is_blacklist
+    }
+}

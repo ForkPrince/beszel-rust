@@ -1,0 +1,295 @@
+//! `beszel-agent` command line entry point.
+
+use beszel_agent::agent::Agent;
+use beszel_agent::config::{get_address, get_data_dir, get_env, get_network};
+use beszel_agent::fingerprint::{delete_fingerprint, get_fingerprint};
+use beszel_agent::health;
+use beszel_agent::protocol::{parse_keys, run_connection_manager, ServerOptions};
+use beszel_agent::VERSION;
+use clap::{Arg, ArgAction, Command};
+use log::LevelFilter;
+use russh::keys::PublicKey;
+use std::sync::Arc;
+
+fn init_logging() {
+    let level = get_env("LOG_LEVEL")
+        .unwrap_or_else(|| "info".to_string())
+        .to_lowercase();
+    let filter = match level.as_str() {
+        "debug" => LevelFilter::Debug,
+        "warn" => LevelFilter::Warn,
+        "error" => LevelFilter::Error,
+        _ => LevelFilter::Info,
+    };
+    let _ = env_logger::Builder::new()
+        .filter_level(filter)
+        .format_timestamp_secs()
+        .try_init();
+}
+
+fn cli() -> Command {
+    Command::new("beszel-agent")
+        .about("Monitoring agent for the Beszel hub")
+        .disable_version_flag(true)
+        .arg(
+            Arg::new("key")
+                .short('k')
+                .long("key")
+                .value_name("key")
+                .num_args(1)
+                .help("Public key(s) for SSH authentication: inline key material or path to a key file"),
+        )
+        .arg(
+            Arg::new("listen")
+                .short('l')
+                .long("listen")
+                .value_name("listen")
+                .num_args(1)
+                .help("Address or port to listen on"),
+        )
+        .arg(
+            Arg::new("url")
+                .short('u')
+                .long("url")
+                .value_name("url")
+                .num_args(1)
+                .help("URL of the Beszel hub"),
+        )
+        .arg(
+            Arg::new("token")
+                .short('t')
+                .long("token")
+                .value_name("token")
+                .num_args(1)
+                .help("Token to use for authentication"),
+        )
+        .arg(
+            Arg::new("china-mirrors")
+                .short('c')
+                .long("china-mirrors")
+                .action(ArgAction::SetTrue)
+                .hide(true)
+                .help("Use mirror for update instead of GitHub"),
+        )
+        .arg(
+            Arg::new("version")
+                .short('v')
+                .long("version")
+                .action(ArgAction::SetTrue)
+                .help("Show version information"),
+        )
+        .subcommand(Command::new("health").about("Check if the agent is running"))
+        .subcommand(
+            Command::new("fingerprint")
+                .about("View or reset the agent fingerprint")
+                .arg(
+                    Arg::new("command")
+                        .value_name("view|reset")
+                        .index(1)
+                        .num_args(0..=1),
+                ),
+        )
+        .subcommand(Command::new("update").about("Update to the latest version"))
+}
+
+/// Convert pflag-era single-dash long flags (`-key`) to clap style (`--key`).
+fn preprocess_args(args: Vec<String>) -> Vec<String> {
+    const FLAGS: [&str; 4] = ["key", "listen", "url", "token"];
+    args.into_iter()
+        .map(|arg| {
+            for flag in FLAGS {
+                let single = format!("-{flag}");
+                let double = format!("--{flag}");
+                if arg == single {
+                    return double;
+                }
+                if let Some(rest) = arg.strip_prefix(&format!("{single}=")) {
+                    return format!("{double}={rest}");
+                }
+            }
+            arg
+        })
+        .collect()
+}
+
+fn fingerprint_usage(program: &str) -> String {
+    format!(
+        "Usage: {program} fingerprint [view|reset]\n\nCommands:\n  view   Print fingerprint (default)\n  reset  Reset saved fingerprint\n"
+    )
+}
+
+fn handle_fingerprint(command: Option<&str>) -> i32 {
+    let sub = command.unwrap_or("");
+    match sub {
+        "" | "view" => match get_data_dir(&[]) {
+            Ok(dir) => {
+                let dir = dir.to_string_lossy().to_string();
+                println!("{}", get_fingerprint(&dir, "", ""));
+                0
+            }
+            Err(err) => {
+                eprintln!("{err}");
+                1
+            }
+        },
+        "help" | "-h" | "--help" => {
+            print!("{}", fingerprint_usage(&std::env::args().next().unwrap_or_default()));
+            0
+        }
+        "reset" => {
+            let dir = match get_data_dir(&[]) {
+                Ok(dir) => dir,
+                Err(err) => {
+                    eprintln!("{err}");
+                    return 1;
+                }
+            };
+            let dir = dir.to_string_lossy().to_string();
+            match delete_fingerprint(&dir) {
+                Ok(()) => {
+                    println!("Fingerprint reset. A new one will be generated on next start.");
+                    0
+                }
+                Err(err) => {
+                    eprintln!("{err}");
+                    1
+                }
+            }
+        }
+        other => {
+            eprintln!(
+                "Unknown command: {other:?}\n\n{}",
+                fingerprint_usage(&std::env::args().next().unwrap_or_default())
+            );
+            1
+        }
+    }
+}
+
+/// Parse inline key material, falling back to reading the value as a file.
+fn parse_key_or_file(value: &str) -> Result<Vec<PublicKey>, String> {
+    match parse_keys(value) {
+        Ok(keys) => Ok(keys),
+        Err(parse_err) => {
+            let data = std::fs::read_to_string(value).map_err(|read_err| {
+                format!("invalid inline key or unreadable key file: {parse_err}\n{read_err}")
+            })?;
+            parse_keys(&data).map_err(|err| format!("invalid key file {value:?}: {err}"))
+        }
+    }
+}
+
+fn load_public_keys(key_flag: Option<&String>) -> Result<Vec<PublicKey>, String> {
+    if let Some(key) = key_flag.filter(|k| !k.is_empty()) {
+        return parse_key_or_file(key);
+    }
+    if let Some(key) = get_env("KEY").filter(|k| !k.is_empty()) {
+        return parse_keys(&key);
+    }
+    let Some(key_file) = get_env("KEY_FILE") else {
+        return Err("no key provided: must set -key flag, KEY env var, or KEY_FILE env var. Use 'beszel-agent help' for usage".to_string());
+    };
+    let contents = std::fs::read_to_string(&key_file)
+        .map_err(|err| format!("failed to read key file: {err}"))?;
+    parse_keys(&contents)
+}
+
+async fn run_agent(options: ServerOptions) -> Result<(), String> {
+    let data_dir = match get_data_dir(&[]) {
+        Ok(dir) => dir.to_string_lossy().to_string(),
+        Err(err) => {
+            log::warn!("Data directory not found err={err}");
+            String::new()
+        }
+    };
+    log::info!("Data directory path={data_dir}");
+
+    let agent = Agent::new(Some(data_dir), options.keys.clone()).await;
+    agent.set_server_addr(options.addr.clone());
+    run_connection_manager(Arc::new(agent), options).await
+}
+
+fn main() {
+    init_logging();
+    let raw_args: Vec<String> = std::env::args().collect();
+    let args = preprocess_args(raw_args);
+    let matches = cli().get_matches_from(args);
+
+    // Subcommands that do not need the async runtime.
+    match matches.subcommand() {
+        Some(("health", _)) => {
+            std::process::exit(match health::check() {
+                Ok(()) => {
+                    print!("ok");
+                    0
+                }
+                Err(err) => {
+                    eprintln!("{err}");
+                    1
+                }
+            });
+        }
+        Some(("fingerprint", sub)) => {
+            let command = sub.get_one::<String>("command").map(String::as_str);
+            std::process::exit(handle_fingerprint(command));
+        }
+        Some(("update", _)) => {
+            eprintln!(
+                "Self-update is not supported in this build of beszel-agent ({VERSION})."
+            );
+            std::process::exit(1);
+        }
+        _ => {}
+    }
+
+    if matches.get_flag("version") {
+        println!("beszel-agent {VERSION}");
+        return;
+    }
+
+    // Flags override the environment for the values the Go agent supports.
+    if let Some(url) = matches.get_one::<String>("url") {
+        std::env::set_var("HUB_URL", url);
+    }
+    if let Some(token) = matches.get_one::<String>("token") {
+        std::env::set_var("TOKEN", token);
+    }
+
+    let keys = match load_public_keys(matches.get_one::<String>("key")) {
+        Ok(keys) => keys,
+        Err(err) => {
+            if cfg!(windows) {
+                // WinGet launches the executable without configuration during
+                // validation; exit successfully there.
+                eprintln!("Failed to load public keys: {err}");
+                return;
+            }
+            eprintln!("Failed to load public keys: {err}");
+            std::process::exit(1);
+        }
+    };
+
+    let listen = matches
+        .get_one::<String>("listen")
+        .cloned()
+        .unwrap_or_default();
+    let addr = get_address(&listen);
+    let network = get_network(&addr);
+    let options = ServerOptions {
+        addr,
+        network,
+        keys,
+    };
+
+    let runtime = match tokio::runtime::Runtime::new() {
+        Ok(runtime) => runtime,
+        Err(err) => {
+            eprintln!("Failed to create runtime: {err}");
+            std::process::exit(1);
+        }
+    };
+    if let Err(err) = runtime.block_on(run_agent(options)) {
+        eprintln!("Failed to start: {err}");
+        std::process::exit(1);
+    }
+}
