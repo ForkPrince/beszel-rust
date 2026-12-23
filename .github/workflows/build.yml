@@ -10,6 +10,9 @@ on:
 permissions:
   contents: read
 
+env:
+  REGISTRY: ghcr.io
+
 jobs:
   test:
     runs-on: ubuntu-latest
@@ -116,8 +119,6 @@ jobs:
     permissions:
       contents: read
       packages: write
-    env:
-      REGISTRY: ghcr.io
     steps:
       - uses: actions/checkout@v4
       - name: Extract Name
@@ -141,7 +142,8 @@ jobs:
             ${{ env.REGISTRY }}/${{ steps.lowercase.outputs.repo }}:${{ github.sha }}
 
   # NVIDIA GPU image (alternative to henrygd/beszel-agent-nvidia) plus a
-  # distroless slim variant. Published as ghcr.io/forkprince/beszel-rust/nvidia.
+  # distroless slim variant. Published under the repository's GHCR namespace
+  # as <repo>/nvidia.
   docker-nvidia:
     needs: test
     if: github.event_name != 'pull_request'
@@ -154,20 +156,21 @@ jobs:
       matrix:
         include:
           - dockerfile: Dockerfile.nvidia
-            tags: |
-              ghcr.io/forkprince/beszel-rust/nvidia:latest
-              ghcr.io/forkprince/beszel-rust/nvidia:${{ github.sha }}
+            tag: latest
+            sha_tag: ${{ github.sha }}
           - dockerfile: Dockerfile.nvidia-slim
-            tags: |
-              ghcr.io/forkprince/beszel-rust/nvidia:slim
-              ghcr.io/forkprince/beszel-rust/nvidia:slim-${{ github.sha }}
+            tag: slim
+            sha_tag: slim-${{ github.sha }}
     steps:
       - uses: actions/checkout@v4
+      - name: Extract Name
+        id: lowercase
+        run: echo "repo=$(echo ${{ github.repository }} | tr '[:upper:]' '[:lower:]')" >> "$GITHUB_OUTPUT"
       - uses: docker/setup-qemu-action@v3
       - uses: docker/setup-buildx-action@v3
       - uses: docker/login-action@v3
         with:
-          registry: ghcr.io
+          registry: ${{ env.REGISTRY }}
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
       - name: Build and push
@@ -177,4 +180,6 @@ jobs:
           file: ${{ matrix.dockerfile }}
           platforms: linux/amd64,linux/arm64
           push: true
-          tags: ${{ matrix.tags }}
+          tags: |
+            ${{ env.REGISTRY }}/${{ steps.lowercase.outputs.repo }}/nvidia:${{ matrix.tag }}
+            ${{ env.REGISTRY }}/${{ steps.lowercase.outputs.repo }}/nvidia:${{ matrix.sha_tag }}
