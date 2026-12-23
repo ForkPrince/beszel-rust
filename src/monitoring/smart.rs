@@ -384,7 +384,10 @@ impl SmartManager {
                 self.data.clear();
                 return (true, Ok(()));
             }
-            for entry in raw.split(',') {
+            let separator = get_env("SMART_DEVICES_SEPARATOR")
+                .filter(|v| !v.is_empty())
+                .unwrap_or_else(|| ",".to_string());
+            for entry in raw.split(&separator) {
                 let entry = entry.trim();
                 if entry.is_empty() {
                     continue;
@@ -446,7 +449,18 @@ impl SmartManager {
 
         let mut data = BTreeMap::new();
         let mut complete = scan_complete;
+        let excluded: std::collections::HashSet<String> = get_env("EXCLUDE_SMART")
+            .map(|v| {
+                v.split(',')
+                    .map(|e| e.trim().to_string())
+                    .filter(|e| !e.is_empty())
+                    .collect()
+            })
+            .unwrap_or_default();
         for (path, dtype) in devices {
+            if excluded.contains(&path) {
+                continue;
+            }
             let mut args: Vec<&str> = vec!["-a", "-j", "--nocheck=standby"];
             if !dtype.is_empty() {
                 args.push("-d");

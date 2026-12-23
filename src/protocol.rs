@@ -782,7 +782,23 @@ pub async fn run_websocket(
     )
     .await
     .map_err(|_| "connection timed out".to_string())?
-    .map_err(|e| e.to_string())?;
+    .map_err(|e| {
+        let message = e.to_string();
+        // EXIT_ON_DNS_ERROR: exit on DNS resolution failure so a
+        // supervisor can restart us with fresh DNS (upstream #1924).
+        if crate::config::get_env("EXIT_ON_DNS_ERROR")
+            .map(|v| v == "true")
+            .unwrap_or(false)
+            && (message.contains("failed to lookup")
+                || message.contains("Name or service not known")
+                || message.contains("Temporary failure in name resolution")
+                || message.contains("nodename nor servname"))
+        {
+            log::error!("DNS resolution failed and EXIT_ON_DNS_ERROR is set: {message}");
+            std::process::exit(1);
+        }
+        message
+    })?;
 
     let mut verified = false;
     loop {
