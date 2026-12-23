@@ -630,7 +630,7 @@ impl Info {
         p.push((6, float(self.cpu)));
         p.push((7, float(self.mem_pct)));
         p.push((8, float(self.disk_pct)));
-        push_float(&mut p, 9, self.bandwidth);
+        p.push((9, float(self.bandwidth))); // deprecated, Go sends it unconditionally
         p.push((10, text(&self.agent_version)));
         push_float(&mut p, 12, self.gpu_pct);
         push_float(&mut p, 13, self.dashboard_temp);
@@ -1015,7 +1015,7 @@ impl PackageUpdates {
 pub struct CombinedData {
     pub stats: Stats,
     pub info: Info,
-    pub containers: Vec<ContainerStats>,
+    pub containers: Option<Vec<ContainerStats>>,
     pub systemd_services: Vec<SystemdService>,
     pub details: Option<Details>,
     pub systemd_services_updated: bool,
@@ -1029,7 +1029,14 @@ impl CombinedData {
             (1, self.info.to_value()),
             (
                 2,
-                arr(self.containers.iter().map(|c| c.to_value()).collect()),
+                // Go sends null when Docker is unavailable, [] when it
+                // is connected with no containers.
+                match &self.containers {
+                    Some(containers) => {
+                        arr(containers.iter().map(|c| c.to_value()).collect())
+                    }
+                    None => Value::Null,
+                },
             ),
         ];
         if !self.systemd_services.is_empty() {
@@ -1317,7 +1324,7 @@ mod tests {
         let value = data.to_value();
         assert!(map_get(&value, 0).is_some());
         assert!(map_get(&value, 1).is_some());
-        assert!(matches!(map_get(&value, 2), Some(Value::Array(_))));
+        assert!(matches!(map_get(&value, 2), Some(Value::Null)));
         assert!(matches!(map_get(&value, 6), Some(Value::Map(_))));
     }
 }

@@ -1568,14 +1568,12 @@ impl MonitorManager {
 }
 
 pub fn sync_response_value(result: Option<MonitorResult>) -> Value {
-    let mut entries = Vec::new();
-    if let Some(result) = result {
-        entries.push((
-            Value::Integer(0.into()),
-            result.to_value(),
-        ));
-    }
-    Value::Map(entries)
+    // Go's SyncResponse.Result is a struct with omitempty, which CBOR
+    // still encodes (zero result) — the hub expects key 0 present.
+    Value::Map(vec![(
+        Value::Integer(0.into()),
+        result.unwrap_or_default().to_value(),
+    )])
 }
 
 // Keep resolve_host used (helper intended for probes).

@@ -454,9 +454,7 @@ impl Agent {
         }
         data.info.wifi = inner.info.wifi.clone();
 
-        if let Some(containers) = Some(inner.docker.collect(cache_time_ms).await) {
-            data.containers = containers;
-        }
+        data.containers = inner.docker.collect(cache_time_ms).await;
 
         let monitor_results: HashMap<String, MonitorResult> =
             self.monitor_manager.get_results(cache_time_ms).await;

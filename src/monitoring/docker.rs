@@ -390,17 +390,17 @@ impl DockerManager {
         info
     }
 
-    pub async fn collect(&mut self, cache_time_ms: u16) -> Vec<ContainerStats> {
+    pub async fn collect(&mut self, cache_time_ms: u16) -> Option<Vec<ContainerStats>> {
         if self.endpoint.is_none() {
-            return Vec::new();
+            return None;
         }
         let resp = match self.request("/containers/json").await {
             Ok(r) if r.status == 200 => r,
-            _ => return Vec::new(),
+            _ => return None,
         };
         let containers: Vec<ApiContainer> = match serde_json::from_slice(&resp.body) {
             Ok(c) => c,
-            Err(_) => return Vec::new(),
+            Err(_) => return None,
         };
         let images: Vec<String> = containers.iter().map(|c| c.image.clone()).collect();
         self.refresh_image_updates(&images);
@@ -582,7 +582,7 @@ impl DockerManager {
             prev.retain(|id, _| valid.contains(id));
         }
         out.sort_by(|a, b| a.name.cmp(&b.name));
-        out
+        Some(out)
     }
 
     pub async fn get_logs(&mut self, id: &str) -> Result<String, String> {
