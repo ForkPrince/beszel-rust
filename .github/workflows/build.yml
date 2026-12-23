@@ -106,6 +106,7 @@ jobs:
               --title "Development build" \
               --notes "Rolling build from the main branch."
           gh release edit latest --prerelease=false
+          (cd dist && sha256sum beszel-agent-linux-* > checksums.txt)
           gh release upload latest dist/* --clobber
 
   docker:

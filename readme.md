@@ -7,6 +7,20 @@ over SSH or by connecting out to the hub over WebSocket.
 This repository holds only the Rust agent. The hub and the original Go agent
 live in their own repositories.
 
+## Install
+
+Linux (glibc) amd64, arm64, armv7 and riscv64 builds are published to the
+rolling `latest` release. Install or update with:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/ForkPrince/beszel-rust/main/scripts/install.sh | sudo sh -s -- -k "ssh-ed25519 AAAA... hub"
+```
+
+Add `-t "$TOKEN" -url http://hub.example.com:8090` for WebSocket setups,
+`--auto-update true` for daily updates, or `-u` to uninstall. Re-running
+the script updates the binary and preserves the existing configuration in
+`/opt/beszel-agent/env`.
+
 ## Build and test
 
 ```sh
