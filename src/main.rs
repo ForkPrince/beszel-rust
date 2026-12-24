@@ -29,7 +29,8 @@ fn init_logging() {
             use std::io::Write;
             let now = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_secs() as i64)
+                // time_t is i32 on 32-bit targets (armv7).
+                .map(|d| d.as_secs() as libc::time_t)
                 .unwrap_or(0);
             let mut tm: libc::tm = unsafe { std::mem::zeroed() };
             unsafe { libc::localtime_r(&now, &mut tm) };
