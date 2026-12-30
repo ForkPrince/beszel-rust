@@ -813,7 +813,20 @@ pub async fn run_websocket(
         message
     })?;
 
+    // Small request/response frames: Nagle only adds latency here.
+    match ws.get_mut() {
+        tokio_tungstenite::MaybeTlsStream::Plain(stream) => {
+            let _ = stream.set_nodelay(true);
+        }
+        tokio_tungstenite::MaybeTlsStream::Rustls(stream) => {
+            let _ = stream.get_ref().0.set_nodelay(true);
+        }
+        _ => {}
+    }
+
     let mut verified = false;
+    let deadline = tokio::time::sleep(WS_DEADLINE);
+    tokio::pin!(deadline);
     loop {
         let message = tokio::select! {
             changed = shutdown.changed() => {
@@ -823,15 +836,18 @@ pub async fn run_websocket(
                 }
                 continue;
             }
-            result = tokio::time::timeout(WS_DEADLINE, ws.next()) => match result {
-                Ok(Some(message)) => message,
-                Ok(None) => break,
-                Err(_) => {
-                    log::warn!("WebSocket connection timed out");
-                    break;
-                }
+            _ = &mut deadline => {
+                log::warn!("WebSocket connection timed out");
+                break;
+            }
+            result = ws.next() => match result {
+                Some(message) => message,
+                None => break,
             }
         };
+        deadline
+            .as_mut()
+            .reset(tokio::time::Instant::now() + WS_DEADLINE);
 
         match message {
             Ok(Message::Binary(data)) => {
