@@ -9,7 +9,8 @@ live in their own repositories.
 
 ## Install
 
-Linux (glibc) amd64, arm64, armv7 and riscv64 builds are published to the
+Static Linux amd64, arm64, armv7 and riscv64 builds (glibc and musl) are
+published to the
 rolling `latest` release. Install or update with:
 
 ```sh

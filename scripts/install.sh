@@ -102,28 +102,11 @@ detect_arch() {
   esac
 }
 
-is_glibc() {
-  for p in \
-    /lib64/ld-linux-x86-64.so.2 \
-    /lib/x86_64-linux-gnu/ld-linux-x86-64.so.2 \
-    /lib/ld-linux-aarch64.so.1 \
-    /lib/ld-linux-armhf.so.3 \
-    /lib/ld-linux-riscv64-lp64d.so.1; do
-    [ -e "$p" ] && return 0
-  done
-  if command -v ldd >/dev/null 2>&1; then
-    ldd --version 2>&1 | grep -qiE 'gnu libc|glibc' && return 0
-  fi
-  return 1
-}
 
 validate_platform() {
   [ "$(uname -s)" = "Linux" ] ||
     fail "Only Linux builds are published for the Rust agent (detected: $(uname -s)). For other platforms use the upstream Go agent installer: https://get.beszel.dev"
   detect_arch >/dev/null
-  if [ -z "$ROOT" ] && ! is_glibc; then
-    fail "The published Rust agent binaries are glibc builds and will not run on this musl-based system. Use the upstream Go agent installer instead: https://get.beszel.dev"
-  fi
 }
 
 init_system() {

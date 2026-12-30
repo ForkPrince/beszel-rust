@@ -837,7 +837,7 @@ fn btrfs_fs_info(path: &str) -> Option<FsInfoArgs> {
         reserved: [0; 992],
     };
     // BTRFS_IOC_FS_INFO = _IOR(0x94, 31, 1024)
-    let request = 0x8400_941fu64 as libc::c_ulong;
+    let request = 0x8400_941fu64 as libc::Ioctl;
     let rc = unsafe { libc::ioctl(fd, request, &mut args as *mut FsInfoArgs) };
     unsafe { libc::close(fd) };
     if rc == 0 {
@@ -866,7 +866,7 @@ fn btrfs_dev_info(path: &str, devid: u64) -> Result<(u64, bool), std::io::Error>
         path: [0; 1024],
     };
     // BTRFS_IOC_DEV_INFO = _IOWR(0x94, 30, 4096)
-    let request = 0xd000_941eu64 as libc::c_ulong;
+    let request = 0xd000_941eu64 as libc::Ioctl;
     let rc = unsafe { libc::ioctl(fd, request, &mut args as *mut DevInfoArgs) };
     let err = std::io::Error::last_os_error();
     unsafe { libc::close(fd) };
