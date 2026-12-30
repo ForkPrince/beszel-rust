@@ -41,14 +41,20 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - target: x86_64-unknown-linux-musl
+          - target: x86_64-unknown-linux-gnu
             artifact: beszel-agent-linux-amd64
-          - target: aarch64-unknown-linux-musl
+          - target: aarch64-unknown-linux-gnu
             artifact: beszel-agent-linux-arm64
-          - target: armv7-unknown-linux-musleabihf
+            linker: aarch64-linux-gnu-gcc
+            apt: gcc-aarch64-linux-gnu
+          - target: armv7-unknown-linux-gnueabihf
             artifact: beszel-agent-linux-arm
-          - target: riscv64gc-unknown-linux-musl
+            linker: arm-linux-gnueabihf-gcc
+            apt: gcc-arm-linux-gnueabihf
+          - target: riscv64gc-unknown-linux-gnu
             artifact: beszel-agent-linux-riscv64
+            linker: riscv64-linux-gnu-gcc
+            apt: gcc-riscv64-linux-gnu
     steps:
       - uses: actions/checkout@v4
       - name: Add Rust target
@@ -62,15 +68,15 @@ jobs:
           key: ${{ runner.os }}-cargo-${{ matrix.target }}-${{ hashFiles('**/Cargo.lock') }}
           restore-keys: |
             ${{ runner.os }}-cargo-${{ matrix.target }}-
-      - name: Install musl tools
-        run: sudo apt-get update && sudo apt-get install -y musl-tools
-      - name: Install cross
-        uses: taiki-e/install-action@v2
-        with:
-          tool: cross
+      - name: Install cross linker
+        if: matrix.apt
+        run: sudo apt-get update && sudo apt-get install -y ${{ matrix.apt }}
       - name: Build
         run: |
-          cross build --release --locked --target ${{ matrix.target }}
+          if [ -n "${{ matrix.linker }}" ]; then
+            export CARGO_TARGET_$(echo "${{ matrix.target }}" | tr 'a-z-' 'A-Z_')_LINKER="${{ matrix.linker }}"
+          fi
+          cargo build --release --locked --target ${{ matrix.target }}
           mkdir -p dist
           cp target/${{ matrix.target }}/release/beszel-agent dist/${{ matrix.artifact }}
       - uses: actions/upload-artifact@v4

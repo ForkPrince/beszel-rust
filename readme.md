@@ -9,7 +9,7 @@ live in their own repositories.
 
 ## Install
 
-Linux (static musl) amd64, arm64, armv7 and riscv64 builds are published to the
+Linux (glibc) amd64, arm64, armv7 and riscv64 builds are published to the
 rolling `latest` release. Install or update with:
 
 ```sh
