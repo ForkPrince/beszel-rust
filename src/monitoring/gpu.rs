@@ -467,6 +467,15 @@ mod nvml {
     // The library handle and function pointers are used from one thread.
     unsafe impl Send for Lib {}
 
+    impl Drop for Lib {
+        fn drop(&mut self) {
+            unsafe {
+                (self.shutdown)();
+                libc::dlclose(self.handle);
+            }
+        }
+    }
+
     fn sym<T>(handle: *mut c_void, name: &str) -> Result<T, String> {
         let c_name = CString::new(name).unwrap();
         let ptr = unsafe { libc::dlsym(handle, c_name.as_ptr()) };
