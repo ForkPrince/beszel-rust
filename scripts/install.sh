@@ -615,7 +615,7 @@ fi
 
 # Smoke-check the staged binary before replacing a working install.
 if [ -z "$ROOT" ] || [ "$(detect_arch)" = "amd64" ]; then
-  staged_version=$("$staged" --version 2>/dev/null || true)
+  staged_version=$("$staged" --version 2>&1 || true)
   case "$staged_version" in
   beszel-agent\ *) echo "Downloaded $staged_version." ;;
   *) fail "Downloaded binary failed its --version smoke check (got: '$staged_version')." ;;

@@ -41,24 +41,18 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - target: x86_64-unknown-linux-gnu
+          - target: x86_64-unknown-linux-gnu.2.17
             artifact: beszel-agent-linux-amd64
-          - target: aarch64-unknown-linux-gnu
+          - target: aarch64-unknown-linux-gnu.2.17
             artifact: beszel-agent-linux-arm64
-            linker: aarch64-linux-gnu-gcc
-            apt: gcc-aarch64-linux-gnu
-          - target: armv7-unknown-linux-gnueabihf
+          - target: armv7-unknown-linux-gnueabihf.2.17
             artifact: beszel-agent-linux-arm
-            linker: arm-linux-gnueabihf-gcc
-            apt: gcc-arm-linux-gnueabihf
-          - target: riscv64gc-unknown-linux-gnu
+          - target: riscv64gc-unknown-linux-gnu.2.35
             artifact: beszel-agent-linux-riscv64
-            linker: riscv64-linux-gnu-gcc
-            apt: gcc-riscv64-linux-gnu
     steps:
       - uses: actions/checkout@v4
       - name: Add Rust target
-        run: rustup target add ${{ matrix.target }}
+        run: rustup target add $(echo "${{ matrix.target }}" | cut -d. -f1-3)
       - uses: actions/cache@v4
         with:
           path: |
@@ -68,17 +62,22 @@ jobs:
           key: ${{ runner.os }}-cargo-${{ matrix.target }}-${{ hashFiles('**/Cargo.lock') }}
           restore-keys: |
             ${{ runner.os }}-cargo-${{ matrix.target }}-
-      - name: Install cross linker
-        if: matrix.apt
-        run: sudo apt-get update && sudo apt-get install -y ${{ matrix.apt }}
+      # cargo-zigbuild links against an old glibc (see the .2.17/.2.35
+      # suffixes above) so the published binaries run on older distros;
+      # plain cargo on the ubuntu-latest runner requires GLIBC_2.39.
+      - name: Install zig
+        uses: mlugg/setup-zig@v2
+        with:
+          version: 0.13.0
+      - name: Install cargo-zigbuild
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-zigbuild
       - name: Build
         run: |
-          if [ -n "${{ matrix.linker }}" ]; then
-            export CARGO_TARGET_$(echo "${{ matrix.target }}" | tr 'a-z-' 'A-Z_')_LINKER="${{ matrix.linker }}"
-          fi
-          cargo build --release --locked --target ${{ matrix.target }}
+          cargo zigbuild --release --locked --target ${{ matrix.target }}
           mkdir -p dist
-          cp target/${{ matrix.target }}/release/beszel-agent dist/${{ matrix.artifact }}
+          cp target/$(echo "${{ matrix.target }}" | cut -d. -f1-3)/release/beszel-agent dist/${{ matrix.artifact }}
       - uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.artifact }}
