@@ -105,10 +105,12 @@ impl Agent {
         // results into `inner` when ready, marking details dirty so the
         // hub receives the updated payload on the next default-interval
         // response.
-        if let Some(count) = crate::monitoring::cpu::container_cpu_count(force_use_cgroup) {
-            if count > 0 {
-                details.threads = count as i64;
-            }
+        // Container cpuset wins over Docker NCPU, like Go.
+        let cpuset_threads = crate::monitoring::cpu::container_cpu_count(force_use_cgroup)
+            .filter(|count| *count > 0)
+            .map(|count| count as i64);
+        if let Some(count) = cpuset_threads {
+            details.threads = count;
         }
         if details.threads > 0 && details.threads < details.cores {
             details.cores = details.threads;
@@ -201,7 +203,7 @@ impl Agent {
                     inner.details.kernel = host_kernel.clone();
                     inner.info.kernel_version = host_kernel;
                 }
-                if host_ncpu > 0 {
+                if host_ncpu > 0 && cpuset_threads.is_none() {
                     inner.details.threads = host_ncpu;
                     if inner.details.threads < inner.details.cores {
                         inner.details.cores = inner.details.threads;
@@ -540,6 +542,13 @@ impl Agent {
         data.info.wifi = inner.info.wifi.clone();
 
         data.containers = inner.docker.collect(cache_time_ms).await;
+        // Podman may only be detected on a later collect (engine not
+        // ready at startup); sync details like Go setIsPodman.
+        if inner.docker.is_podman && !inner.details.podman {
+            inner.details.podman = true;
+            inner.info.podman = true;
+            inner.details_dirty = true;
+        }
 
         data.info.proxmox = None;
         data.info.proxmox_configured = false;

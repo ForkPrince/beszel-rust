@@ -13,6 +13,7 @@ use tokio::net::UnixStream;
 enum Endpoint {
     Unix(String),
     Tcp(String),
+    TlsTcp(String, String),
     #[cfg(windows)]
     NamedPipe(String),
 }
@@ -51,6 +52,19 @@ async fn transport_request(endpoint: &Endpoint, request: &str) -> std::io::Resul
             stream.read_to_end(&mut buf).await?;
             Ok(buf)
         }
+        Endpoint::TlsTcp(addr, server_name) => {
+            // Go sends https DOCKER_HOST requests in plaintext (its
+            // requests are http://localhost); use real TLS instead.
+            let stream = tokio::net::TcpStream::connect(addr).await?;
+            let name = rustls::pki_types::ServerName::try_from(server_name.clone())
+                .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
+            let connector = tokio_rustls::TlsConnector::from(docker_tls_config());
+            let mut stream = connector.connect(name, stream).await?;
+            stream.write_all(request.as_bytes()).await?;
+            let mut buf = Vec::new();
+            stream.read_to_end(&mut buf).await?;
+            Ok(buf)
+        }
         #[cfg(windows)]
         Endpoint::NamedPipe(path) => {
             let mut stream =
@@ -60,6 +74,80 @@ async fn transport_request(endpoint: &Endpoint, request: &str) -> std::io::Resul
             stream.read_to_end(&mut buf).await?;
             Ok(buf)
         }
+    }
+}
+
+fn docker_tls_config() -> std::sync::Arc<rustls::ClientConfig> {
+    static CONFIG: std::sync::OnceLock<std::sync::Arc<rustls::ClientConfig>> =
+        std::sync::OnceLock::new();
+    CONFIG
+        .get_or_init(|| {
+            let mut roots = rustls::RootCertStore::empty();
+            for cert in rustls_native_certs::load_native_certs().certs {
+                let _ = roots.add(cert);
+            }
+            if let Some(path) = get_env("CA_CERT_FILE").filter(|v| !v.is_empty()) {
+                if let Ok(pem) = std::fs::read(&path) {
+                    let mut reader = std::io::BufReader::new(&pem[..]);
+                    for cert in rustls_pemfile::certs(&mut reader).flatten() {
+                        let _ = roots.add(cert);
+                    }
+                }
+            }
+            std::sync::Arc::new(
+                rustls::ClientConfig::builder_with_provider(std::sync::Arc::new(
+                    crate::tls_provider(),
+                ))
+                .with_safe_default_protocol_versions()
+                .expect("tls versions")
+                .with_root_certificates(roots)
+                .with_no_client_auth(),
+            )
+        })
+        .clone()
+}
+
+/// Parse DOCKER_HOST like Go: unix/tcp/http/https (npipe on Windows);
+/// anything else is a startup error, not silently no containers.
+fn parse_docker_host(host: &str) -> Result<Endpoint, String> {
+    let Some((scheme, rest)) = host.split_once("://") else {
+        return Err(format!("Invalid DOCKER_HOST scheme={host}"));
+    };
+    match scheme {
+        "unix" => Ok(Endpoint::Unix(rest.to_string())),
+        "tcp" | "http" | "https" => {
+            let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+            if authority.is_empty() {
+                return Err(format!("Invalid DOCKER_HOST scheme={scheme}"));
+            }
+            if scheme == "https" {
+                let server_name = authority
+                    .rsplit_once(':')
+                    .filter(|(h, _)| !h.is_empty() && !h.ends_with(']'))
+                    .map(|(h, _)| h)
+                    .unwrap_or(authority)
+                    .trim_matches(['[', ']'])
+                    .to_string();
+                Ok(Endpoint::TlsTcp(authority.to_string(), server_name))
+            } else {
+                Ok(Endpoint::Tcp(authority.to_string()))
+            }
+        }
+        #[cfg(windows)]
+        "npipe" => Ok(Endpoint::NamedPipe(rest.to_string())),
+        _ => Err(format!("Invalid DOCKER_HOST scheme={scheme}")),
+    }
+}
+
+/// DOCKER_TIMEOUT like Go time.ParseDuration; zero/negative means no
+/// timeout (http.Client semantics), invalid is a startup error.
+fn parse_docker_timeout(raw: &str) -> Result<Duration, String> {
+    if let Some(rest) = raw.strip_prefix('-') {
+        parse_duration(rest).map(|_| Duration::ZERO).ok_or_else(|| {
+            format!("time: invalid duration {raw:?}")
+        })
+    } else {
+        parse_duration(raw).ok_or_else(|| format!("time: invalid duration {raw:?}"))
     }
 }
 
@@ -234,6 +322,7 @@ pub struct DockerManager {
     endpoint: Option<Endpoint>,
     timeout: Duration,
     pub is_podman: bool,
+    is_windows: bool,
     exclude: Vec<String>,
     prev: HashMap<u16, HashMap<String, PrevContainer>>,
     cache: HashMap<String, ContainerStats>,
@@ -257,6 +346,7 @@ struct PrevContainer {
     cpu_container: u64,
     cpu_system: u64,
     read: Option<Instant>,
+    read_nanos: i128,
     net_sent: u64,
     net_recv: u64,
     net_at: Option<Instant>,
@@ -300,6 +390,8 @@ struct ApiPort {
 struct ApiStats {
     #[serde(rename = "read", default)]
     read: String,
+    #[serde(rename = "num_procs", default)]
+    num_procs: u32,
     #[serde(rename = "blkio_stats", default)]
     blkio_stats: Option<BlkioStats>,
     #[serde(rename = "cpu_stats", default)]
@@ -344,6 +436,8 @@ struct CpuUsage {
 struct MemoryStats {
     #[serde(rename = "usage", default)]
     usage: u64,
+    #[serde(rename = "privateworkingset", default)]
+    private_working_set: u64,
     #[serde(rename = "stats", default)]
     stats: MemoryStatsStats,
 }
@@ -372,6 +466,7 @@ impl DockerManager {
                     endpoint: None,
                     timeout: Duration::from_millis(2100),
                     is_podman: false,
+                    is_windows: false,
                     exclude: Vec::new(),
                     prev: HashMap::new(),
                     cache: HashMap::new(),
@@ -412,30 +507,28 @@ impl DockerManager {
                 }
             }
         };
-        let endpoint = if let Some(rest) = host.strip_prefix("npipe://") {
-            #[cfg(windows)]
-            {
-                Some(Endpoint::NamedPipe(rest.to_string()))
+        let endpoint = match parse_docker_host(&host) {
+            Ok(endpoint) => Some(endpoint),
+            Err(err) => {
+                // Go exits on an invalid DOCKER_HOST/DOCKER_TIMEOUT
+                // instead of silently reporting no containers.
+                log::error!("{err}");
+                std::process::exit(1);
             }
-            #[cfg(not(windows))]
-            {
-                let _ = rest;
-                None
-            }
-        } else if let Some(rest) = host.strip_prefix("unix://") {
-            Some(Endpoint::Unix(rest.to_string()))
-        } else if let Some(rest) = host.strip_prefix("tcp://") {
-            Some(Endpoint::Tcp(rest.to_string()))
-        } else if let Some(rest) = host.strip_prefix("http://") {
-            Some(Endpoint::Tcp(rest.to_string()))
-        } else if let Some(rest) = host.strip_prefix("https://") {
-            Some(Endpoint::Tcp(rest.to_string()))
-        } else {
-            None
         };
-        let timeout = get_env("DOCKER_TIMEOUT")
-            .and_then(|v| parse_duration(&v))
-            .unwrap_or(Duration::from_millis(2100));
+        let timeout = match get_env("DOCKER_TIMEOUT") {
+            Some(raw) => match parse_docker_timeout(&raw) {
+                Ok(timeout) => {
+                    log::info!("DOCKER_TIMEOUT timeout={timeout:?}");
+                    timeout
+                }
+                Err(err) => {
+                    log::error!("{err}");
+                    std::process::exit(1);
+                }
+            },
+            None => Duration::from_millis(2100),
+        };
         let exclude = get_env("EXCLUDE_CONTAINERS")
             .map(|v| {
                 v.split(',')
@@ -463,6 +556,7 @@ impl DockerManager {
             endpoint,
             timeout,
             is_podman: false,
+            is_windows: false,
             exclude,
             prev: HashMap::new(),
             cache: HashMap::new(),
@@ -567,6 +661,7 @@ impl DockerManager {
             if server.starts_with("Libpod") {
                 self.is_podman = true;
             }
+            self.is_windows = server.contains("windows");
         }
         Ok(resp)
     }
@@ -585,10 +680,14 @@ async fn docker_request(
         let raw = transport_request(&endpoint, &request).await?;
         Ok::<Vec<u8>, std::io::Error>(raw)
     };
-    let raw = tokio::time::timeout(timeout, fut)
-        .await
-        .map_err(|_| "docker request timed out".to_string())?
-        .map_err(|e| e.to_string())?;
+    let raw = if timeout.is_zero() {
+        fut.await.map_err(|e| e.to_string())?
+    } else {
+        tokio::time::timeout(timeout, fut)
+            .await
+            .map_err(|_| "docker request timed out".to_string())?
+            .map_err(|e| e.to_string())?
+    };
     let Some(split) = raw.windows(4).position(|w| w == b"\r\n\r\n") else {
         return Err("invalid docker response".to_string());
     };
@@ -783,59 +882,74 @@ impl DockerManager {
             let Some(api) = stats_by_index.remove(&index) else {
                 continue;
             };
-            let disk_io = self.calculate_block_io_rates(
-                &id,
-                api.blkio_stats.as_ref(),
-                cache_time_ms,
-                parse_rfc3339_nanos(&api.read).unwrap_or(0),
-            );
             let prev_ref = self.prev.entry(cache_time_ms).or_default();
             let prev = prev_ref.get(&id).cloned().unwrap_or_default();
             let cpu_container = api.cpu_stats.cpu_usage.total_usage;
             let cpu_system = api.cpu_stats.system_cpu_usage;
-            let mut cpu_pct = 0.0;
-            if let Some(prev_read) = prev.read {
-                if prev.cpu_container > 0 && cpu_container >= prev.cpu_container {
-                    let cpu_delta = cpu_container - prev.cpu_container;
-                    if self.is_podman && api.cpu_stats.online_cpus > 0 {
-                        let elapsed_ns = now.duration_since(prev_read).as_nanos() as u64;
-                        let capacity = elapsed_ns.saturating_mul(api.cpu_stats.online_cpus as u64);
-                        if capacity > 0 {
-                            cpu_pct = cpu_delta as f64 / capacity as f64 * 100.0;
-                        }
-                    } else if cpu_system > prev.cpu_system && prev.cpu_system > 0 {
-                        let sys_delta = cpu_system - prev.cpu_system;
-                        if sys_delta > 0 {
-                            cpu_pct = cpu_delta as f64 / sys_delta as f64 * 100.0;
-                        }
-                    }
-                }
-            }
-            let mut mem_usage = api.memory_stats.usage;
-            let cache = if api.memory_stats.stats.inactive_file > 0 {
-                api.memory_stats.stats.inactive_file
+            let read_nanos = parse_rfc3339_nanos(&api.read).unwrap_or(0);
+            let elapsed_ns = if prev.read_nanos > 0 && read_nanos > prev.read_nanos {
+                (read_nanos - prev.read_nanos) as u64
             } else {
-                api.memory_stats.stats.cache
+                prev.read
+                    .map(|t| now.duration_since(t).as_nanos() as u64)
+                    .unwrap_or(0)
             };
-            mem_usage = mem_usage.saturating_sub(cache);
-            if mem_usage > 100 * 1024 * 1024 * 1024 * 1024 {
-                mem_usage = 0;
+            let mut cpu_pct = if self.is_windows {
+                cpu_pct_windows(prev.cpu_container, cpu_container, elapsed_ns, api.num_procs)
+            } else if self.is_podman && api.cpu_stats.online_cpus > 0 {
+                cpu_pct_podman(
+                    prev.cpu_container,
+                    cpu_container,
+                    elapsed_ns,
+                    api.cpu_stats.online_cpus,
+                )
+            } else {
+                cpu_pct_linux(prev.cpu_container, prev.cpu_system, cpu_container, cpu_system)
+            };
+            let Some(mem_usage) = calculate_memory_usage(&api, self.is_windows) else {
+                // Bad memory stats: Go's retry recreates the entry and
+                // it is reported zeroed; previous CPU values are not
+                // stored. Keep the container, zero the sample.
+                log::error!("{name} - bad memory stats");
+                let item = ContainerStats {
+                    name,
+                    cpu: 0.0,
+                    mem: 0.0,
+                    network_sent: 0.0,
+                    network_recv: 0.0,
+                    bandwidth: [0, 0],
+                    health: health,
+                    status: status_text,
+                    id: id.clone(),
+                    update_available: self.cached_image_update(&ctr.image),
+                    image: ctr.image,
+                    ports: String::new(),
+                    stack: stack_name(ctr.labels.as_ref()),
+                    disk_io: None,
+                };
+                self.cache.insert(id, item.clone());
+                out.push(item);
+                continue;
+            };
+            if cpu_pct > 100.0 {
+                // Go stores the CPU baseline, retries, and reports the
+                // container with 0% CPU and valid memory/network.
+                log::error!("{name} cpu pct greater than 100: {cpu_pct}");
+                cpu_pct = 0.0;
             }
+            let disk_io = self.calculate_block_io_rates(
+                &id,
+                api.blkio_stats.as_ref(),
+                cache_time_ms,
+                read_nanos,
+            );
             let total_sent: u64 = api.networks.values().map(|n| n.tx_bytes).sum();
             let total_recv: u64 = api.networks.values().map(|n| n.rx_bytes).sum();
             let (sent_rate, recv_rate) = if let Some(prev_read) = prev.net_at {
                 let elapsed_ms = now.duration_since(prev_read).as_millis() as u64;
                 if elapsed_ms > 0 {
-                    let ds = if total_sent >= prev.net_sent {
-                        total_sent - prev.net_sent
-                    } else {
-                        0
-                    };
-                    let dr = if total_recv >= prev.net_recv {
-                        total_recv - prev.net_recv
-                    } else {
-                        0
-                    };
+                    let ds = total_sent.saturating_sub(prev.net_sent);
+                    let dr = total_recv.saturating_sub(prev.net_recv);
                     let s = ds.saturating_mul(1000) / elapsed_ms;
                     let r = dr.saturating_mul(1000) / elapsed_ms;
                     (
@@ -848,12 +962,14 @@ impl DockerManager {
             } else {
                 (0, 0)
             };
-            prev_ref.insert(
+            // prev_ref borrow ended above; re-acquire to store.
+            self.prev.entry(cache_time_ms).or_default().insert(
                 id.clone(),
                 PrevContainer {
                     cpu_container,
                     cpu_system,
                     read: Some(now),
+                    read_nanos,
                     net_sent: total_sent,
                     net_recv: total_recv,
                     net_at: Some(now),
@@ -1001,6 +1117,9 @@ impl DockerManager {
     }
 
     pub async fn get_logs(&mut self, id: &str) -> Result<String, String> {
+        if self.endpoint.is_none() {
+            return Ok(String::new());
+        }
         if !valid_container_id(id) {
             return Err("invalid container id".to_string());
         }
@@ -1051,6 +1170,9 @@ impl DockerManager {
     }
 
     pub async fn get_info(&mut self, id: &str) -> Result<String, String> {
+        if self.endpoint.is_none() {
+            return Ok(String::new());
+        }
         if !valid_container_id(id) {
             return Err("invalid container id".to_string());
         }
@@ -1071,6 +1193,56 @@ impl DockerManager {
         }
         serde_json::to_string(&value).map_err(|e| e.to_string())
     }
+}
+
+fn cpu_pct_linux(prev_container: u64, prev_system: u64, container: u64, system: u64) -> f64 {
+    if container < prev_container || system < prev_system {
+        return 0.0;
+    }
+    let system_delta = system - prev_system;
+    if system_delta == 0 || prev_container == 0 {
+        return 0.0;
+    }
+    (container - prev_container) as f64 / system_delta as f64 * 100.0
+}
+
+fn cpu_pct_podman(prev_container: u64, container: u64, elapsed_ns: u64, online_cpus: u32) -> f64 {
+    if prev_container == 0 || online_cpus == 0 || container < prev_container {
+        return 0.0;
+    }
+    let capacity = elapsed_ns.saturating_mul(online_cpus as u64);
+    if capacity == 0 {
+        return 0.0;
+    }
+    (container - prev_container) as f64 / capacity as f64 * 100.0
+}
+
+/// Windows counters are in 100ns intervals, scaled by processor count.
+fn cpu_pct_windows(prev_container: u64, container: u64, elapsed_ns: u64, num_procs: u32) -> f64 {
+    if container < prev_container {
+        return 0.0;
+    }
+    let poss_intervals = (elapsed_ns / 100).saturating_mul(num_procs as u64);
+    if poss_intervals == 0 {
+        return 0.0;
+    }
+    (container - prev_container) as f64 / poss_intervals as f64 * 100.0
+}
+
+fn calculate_memory_usage(api: &ApiStats, is_windows: bool) -> Option<u64> {
+    if is_windows {
+        return Some(api.memory_stats.private_working_set);
+    }
+    let cache = if api.memory_stats.stats.inactive_file > 0 {
+        api.memory_stats.stats.inactive_file
+    } else {
+        api.memory_stats.stats.cache
+    };
+    let used = api.memory_stats.usage.saturating_sub(cache);
+    if used == 0 || used > 100 * 1024 * 1024 * 1024 * 1024 {
+        return None;
+    }
+    Some(used)
 }
 
 fn inspect_name(value: &serde_json::Value) -> Option<String> {
@@ -1625,10 +1797,14 @@ async fn request_endpoint(
         let raw = transport_request(&endpoint, &request).await?;
         Ok::<Vec<u8>, std::io::Error>(raw)
     };
-    let raw = tokio::time::timeout(timeout, fut)
-        .await
-        .map_err(|_| "docker request timed out".to_string())?
-        .map_err(|e| e.to_string())?;
+    let raw = if timeout.is_zero() {
+        fut.await.map_err(|e| e.to_string())?
+    } else {
+        tokio::time::timeout(timeout, fut)
+            .await
+            .map_err(|_| "docker request timed out".to_string())?
+            .map_err(|e| e.to_string())?
+    };
     let Some(split) = raw.windows(4).position(|w| w == b"\r\n\r\n") else {
         return Err("invalid docker response".to_string());
     };
@@ -1709,6 +1885,7 @@ mod docker_v022_tests {
             endpoint,
             timeout: Duration::from_secs(5),
             is_podman: false,
+            is_windows: false,
             exclude: Vec::new(),
             prev: HashMap::new(),
             cache: HashMap::new(),
@@ -2074,5 +2251,56 @@ mod docker_v022_tests {
         ];
         let names = resolve_container_names(Some(&tmpl), &inputs);
         assert_eq!(names, vec!["web-1", "web-2", "api", "hidden"]);
+    }
+
+    #[test]
+    fn docker_host_and_timeout_parsing() {
+        assert!(matches!(
+            parse_docker_host("unix:///var/run/docker.sock"),
+            Ok(Endpoint::Unix(_))
+        ));
+        assert!(matches!(
+            parse_docker_host("tcp://host:2375"),
+            Ok(Endpoint::Tcp(_))
+        ));
+        match parse_docker_host("https://host.example:2376/path") {
+            Ok(Endpoint::TlsTcp(addr, name)) => {
+                assert_eq!(addr, "host.example:2376");
+                assert_eq!(name, "host.example");
+            }
+            other => panic!("expected TLS endpoint, got {other:?}"),
+        }
+        assert!(parse_docker_host("bogus://host").is_err());
+        assert!(parse_docker_host("host:2375").is_err());
+        assert!(parse_docker_host("tcp://").is_err());
+        assert_eq!(parse_docker_timeout("0").unwrap(), Duration::ZERO);
+        assert_eq!(parse_docker_timeout("-5s").unwrap(), Duration::ZERO);
+        assert_eq!(
+            parse_docker_timeout("3s").unwrap(),
+            Duration::from_secs(3)
+        );
+        assert!(parse_docker_timeout("bogus").is_err());
+    }
+
+    #[test]
+    fn container_cpu_and_memory_formulas() {
+        assert_eq!(cpu_pct_linux(100, 1000, 200, 2000), 10.0);
+        assert_eq!(cpu_pct_linux(200, 1000, 100, 2000), 0.0);
+        assert_eq!(cpu_pct_podman(0, 100, 1_000_000_000, 4), 0.0);
+        assert_eq!(cpu_pct_podman(100, 100 + 2_000_000_000, 1_000_000_000, 4), 50.0);
+        // Windows: 1s elapsed, 4 procs -> 40M 100ns intervals; using
+        // 20M is 50%.
+        assert_eq!(cpu_pct_windows(100, 100 + 20_000_000, 1_000_000_000, 4), 50.0);
+        assert_eq!(cpu_pct_windows(200, 100, 1_000_000_000, 4), 0.0);
+        let mut api = ApiStats::default();
+        api.memory_stats.usage = 1000;
+        api.memory_stats.stats.inactive_file = 400;
+        assert_eq!(calculate_memory_usage(&api, false), Some(600));
+        api.memory_stats.usage = 400;
+        assert_eq!(calculate_memory_usage(&api, false), None);
+        api.memory_stats.usage = 200 * 1024 * 1024 * 1024 * 1024;
+        assert_eq!(calculate_memory_usage(&api, false), None);
+        api.memory_stats.private_working_set = 12345;
+        assert_eq!(calculate_memory_usage(&api, true), Some(12345));
     }
 }
