@@ -1,3 +1,4 @@
+use crate::config::proc_root;
 use std::collections::HashMap;
 use std::fs;
 use std::time::Instant;
@@ -385,7 +386,7 @@ impl CpuCollector {
                 c.cgroup_samples.insert(60_000, sample);
             }
         }
-        if let Ok(content) = fs::read_to_string("/proc/stat") {
+        if let Ok(content) = fs::read_to_string(proc_root().join("stat")) {
             let (total, cores) = parse_proc_stat(&content);
             c.last_total.insert(60_000, total);
             c.last_cores.insert(60_000, cores);
@@ -465,7 +466,7 @@ impl CpuCollector {
         if let Some(metrics) = self.cgroup_metrics(cache_time_ms) {
             return (metrics, Vec::new());
         }
-        let content = fs::read_to_string("/proc/stat").unwrap_or_default();
+        let content = fs::read_to_string(proc_root().join("stat")).unwrap_or_default();
         let (current, current_cores) = parse_proc_stat(&content);
         let prev = self
             .last_total

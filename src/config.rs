@@ -11,6 +11,35 @@ pub fn get_env(key: &str) -> Option<String> {
         .or_else(|| env::var(key).ok())
 }
 
+/// Host filesystem roots, like gopsutil's HostProc/HostSys/HostEtc: the
+/// HOST_PROC/HOST_SYS/HOST_ETC environment variables point at the host's
+/// mounts in the Kubernetes DaemonSet / locked-down Docker pattern, so
+/// collection follows the host instead of the container. Empty values
+/// fall back to the default, matching gopsutil; PathBuf::join absorbs
+/// trailing slashes the way filepath.Join does.
+fn host_root(var: &str, default: &str) -> PathBuf {
+    host_root_from(get_env(var), default)
+}
+
+fn host_root_from(value: Option<String>, default: &str) -> PathBuf {
+    value
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(default))
+}
+
+pub fn proc_root() -> PathBuf {
+    host_root("HOST_PROC", "/proc")
+}
+
+pub fn sys_root() -> PathBuf {
+    host_root("HOST_SYS", "/sys")
+}
+
+pub fn etc_root() -> PathBuf {
+    host_root("HOST_ETC", "/etc")
+}
+
 pub fn env_bool(key: &str) -> bool {
     get_env(key).map(|v| v == "true").unwrap_or(false)
 }
@@ -407,6 +436,23 @@ mod tests {
         })
         .unwrap();
         assert!(config.insecure_tls);
+    }
+
+    #[test]
+    fn host_roots_match_gopsutil() {
+        assert_eq!(host_root_from(None, "/proc"), PathBuf::from("/proc"));
+        assert_eq!(
+            host_root_from(Some(String::new()), "/proc"),
+            PathBuf::from("/proc")
+        );
+        assert_eq!(
+            host_root_from(Some("/host/proc".into()), "/proc").join("stat"),
+            PathBuf::from("/host/proc/stat")
+        );
+        assert_eq!(
+            host_root_from(Some("/host/proc/".into()), "/proc").join("stat"),
+            PathBuf::from("/host/proc/stat")
+        );
     }
 
     #[test]

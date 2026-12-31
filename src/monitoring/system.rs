@@ -1,4 +1,4 @@
-use crate::config::{get_env, parse_duration};
+use crate::config::{etc_root, get_env, parse_duration, proc_root, sys_root};
 use crate::wire::{Details, Info, Stats, WiFi};
 use std::collections::BTreeMap;
 use std::fs;
@@ -36,7 +36,7 @@ pub fn hostname() -> String {
             return String::from_utf8_lossy(&buf[..end]).to_string();
         }
     }
-    fs::read_to_string("/etc/hostname")
+    fs::read_to_string(etc_root().join("hostname"))
         .map(|s| s.trim().to_string())
         .unwrap_or_default()
     }
@@ -61,7 +61,7 @@ pub fn kernel_version() -> String {
             .collect();
         return String::from_utf8_lossy(&bytes).to_string();
     }
-    fs::read_to_string("/proc/sys/kernel/osrelease")
+    fs::read_to_string(proc_root().join("sys/kernel/osrelease"))
         .map(|s| s.trim().to_string())
         .unwrap_or_default()
     }
@@ -95,7 +95,7 @@ pub fn os_pretty_name() -> String {
     }
     #[cfg(not(any(target_os = "windows", target_os = "macos")))]
     {
-    if let Ok(content) = fs::read_to_string("/etc/os-release") {
+    if let Ok(content) = fs::read_to_string(etc_root().join("os-release")) {
         for line in content.lines() {
             if let Some(rest) = line.strip_prefix("PRETTY_NAME=") {
                 return rest.trim().trim_matches('"').to_string();
@@ -126,7 +126,7 @@ pub fn cpu_summary() -> CpuInfoSummary {
     }
     #[cfg(not(any(target_os = "windows", target_os = "macos")))]
     {
-    let content = fs::read_to_string("/proc/cpuinfo").unwrap_or_default();
+    let content = fs::read_to_string(proc_root().join("cpuinfo")).unwrap_or_default();
     let mut model = String::new();
     let mut logical = 0i64;
     let mut cores_per_socket = 0i64;
@@ -211,7 +211,7 @@ pub fn cpu_summary() -> CpuInfoSummary {
         model = parts.join(" / ");
     }
     if model.is_empty() {
-        if let Ok(cpu) = fs::read_to_string("/sys/devices/system/cpu/cpu0/partname") {
+        if let Ok(cpu) = fs::read_to_string(sys_root().join("devices/system/cpu/cpu0/partname")) {
             model = cpu.trim().to_string();
         }
     }
@@ -235,7 +235,7 @@ pub fn uptime() -> u64 {
     }
     #[cfg(not(any(target_os = "windows", target_os = "macos")))]
     {
-    if let Ok(content) = fs::read_to_string("/proc/uptime") {
+    if let Ok(content) = fs::read_to_string(proc_root().join("uptime")) {
         if let Some(first) = content.split_whitespace().next() {
             if let Ok(secs) = first.parse::<f64>() {
                 if secs.is_finite() && secs >= 0.0 {

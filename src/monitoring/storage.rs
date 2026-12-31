@@ -1,6 +1,6 @@
 //! ZFS and Btrfs storage pool metrics and detail payloads.
 
-use crate::config::get_env;
+use crate::config::{get_env, proc_root, sys_root};
 use crate::monitoring::run_command;
 use crate::wire::{Stats, ZfsPool};
 use ciborium::Value;
@@ -255,8 +255,10 @@ fn proc_zfs_path() -> PathBuf {
     if let Some(path) = get_env("PROC_ZFS_PATH") {
         return PathBuf::from(path);
     }
-    let lpl = get_env("PROC_LPL_ZFS_PATH").unwrap_or_else(|| "/proc/lpl/kstat/zfs".into());
-    kstat_root(Path::new("/proc/spl/kstat/zfs"), Path::new(&lpl))
+    let lpl = get_env("PROC_LPL_ZFS_PATH")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| proc_root().join("lpl/kstat/zfs"));
+    kstat_root(&proc_root().join("spl/kstat/zfs"), &lpl)
 }
 
 fn dev_zfs_path() -> PathBuf {
@@ -865,7 +867,9 @@ pub struct BtrfsFilesystem {
 }
 
 fn sysfs_btrfs_path() -> PathBuf {
-    PathBuf::from(get_env("SYSFS_BTRFS_PATH").unwrap_or_else(|| "/sys/fs/btrfs".into()))
+    get_env("SYSFS_BTRFS_PATH")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| sys_root().join("fs/btrfs"))
 }
 fn scrub_status_dir() -> PathBuf {
     PathBuf::from(get_env("BTRFS_SCRUB_STATUS_DIR").unwrap_or_else(|| "/var/lib/btrfs".into()))
@@ -950,10 +954,14 @@ fn read_btrfs_scrub(path: &Path, raw_used: u64) -> ScrubStatus {
 }
 
 fn mounts_path() -> PathBuf {
-    PathBuf::from(get_env("PROC_MOUNTS_PATH").unwrap_or_else(|| "/proc/self/mounts".into()))
+    get_env("PROC_MOUNTS_PATH")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| proc_root().join("self/mounts"))
 }
 fn mountinfo_path() -> PathBuf {
-    PathBuf::from(get_env("PROC_MOUNTINFO_PATH").unwrap_or_else(|| "/proc/self/mountinfo".into()))
+    get_env("PROC_MOUNTINFO_PATH")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| proc_root().join("self/mountinfo"))
 }
 
 fn unescape_mount_path(path: &str) -> String {

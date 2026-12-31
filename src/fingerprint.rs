@@ -1,3 +1,5 @@
+#[cfg(not(any(target_os = "windows", target_os = "macos")))]
+use crate::config::{etc_root, proc_root, sys_root};
 use sha2::{Digest, Sha256};
 use std::fs;
 use std::path::Path;
@@ -64,27 +66,15 @@ fn host_id() -> Option<String> {
     }
     #[cfg(not(any(target_os = "windows", target_os = "macos")))]
     {
-        let root = |var: &str, default: &str| {
-            std::env::var(var)
-                .ok()
-                .filter(|v| !v.is_empty())
-                .unwrap_or_else(|| default.to_string())
-        };
-        let read_first_line = |path: String| {
+        let read_first_line = |path: std::path::PathBuf| {
             fs::read_to_string(path)
                 .ok()
                 .and_then(|c| c.lines().next().map(|l| l.trim().to_string()))
         };
         host_id_from_sources(
-            read_first_line(format!(
-                "{}/class/dmi/id/product_uuid",
-                root("HOST_SYS", "/sys")
-            )),
-            read_first_line(format!("{}/machine-id", root("HOST_ETC", "/etc"))),
-            read_first_line(format!(
-                "{}/sys/kernel/random/boot_id",
-                root("HOST_PROC", "/proc")
-            )),
+            read_first_line(sys_root().join("class/dmi/id/product_uuid")),
+            read_first_line(etc_root().join("machine-id")),
+            read_first_line(proc_root().join("sys/kernel/random/boot_id")),
         )
     }
 }

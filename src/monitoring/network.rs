@@ -1,4 +1,4 @@
-use crate::config::get_env;
+use crate::config::{get_env, proc_root, sys_root};
 use crate::monitoring::NameFilter;
 use crate::wire::WiFi;
 use std::collections::{BTreeMap, HashMap};
@@ -46,7 +46,7 @@ fn read_nic_counters() -> BTreeMap<String, NicCounters> {
     }
     #[cfg(not(any(target_os = "windows", target_os = "macos")))]
     {
-        let content = fs::read_to_string("/proc/net/dev").unwrap_or_default();
+        let content = fs::read_to_string(proc_root().join("net/dev")).unwrap_or_default();
         parse_proc_net_dev(&content)
     }
 }
@@ -303,7 +303,7 @@ impl NetworkCollector {
 
 fn discover_wifi_ifaces() -> Vec<String> {
     let mut ifaces = Vec::new();
-    if let Ok(entries) = fs::read_dir("/sys/class/net") {
+    if let Ok(entries) = fs::read_dir(sys_root().join("class/net")) {
         for entry in entries.flatten() {
             let wireless =
                 entry.path().join("wireless").exists() || entry.path().join("phy80211").exists();
@@ -353,7 +353,7 @@ fn collect_wifi(ifaces: &[String]) -> WifiSnapshot {
                 continue;
             }
         }
-        if let Ok(raw) = fs::read_to_string("/proc/net/wireless") {
+        if let Ok(raw) = fs::read_to_string(proc_root().join("net/wireless")) {
             if let Some(signal) = parse_proc_net_wireless(&raw, iface) {
                 wifi.insert(
                     iface.clone(),
@@ -420,10 +420,8 @@ pub fn tcp_connections() -> [u32; 3] {
     if cfg!(not(target_os = "linux")) {
         return [0, 0, 0];
     }
-    let proc_dir = get_env("HOST_PROC")
-        .filter(|v| !v.is_empty())
-        .unwrap_or_else(|| "/proc".to_string());
-    let net_dir = format!("{proc_dir}/net");
+    let net_dir = proc_root().join("net");
+    let net_dir = net_dir.to_string_lossy();
     let sockstat = fs::read_to_string(format!("{net_dir}/sockstat")).unwrap_or_default();
     let sockstat6 = fs::read_to_string(format!("{net_dir}/sockstat6")).ok();
     let snmp = fs::read_to_string(format!("{net_dir}/snmp")).unwrap_or_default();

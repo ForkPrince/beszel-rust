@@ -70,14 +70,10 @@ fn read_trim(path: &Path) -> String {
 
 fn sys_root() -> PathBuf {
     // Go/gopsutil order: SYS_SENSORS override, then HOST_SYS, then /sys.
-    for var in ["SYS_SENSORS", "HOST_SYS"] {
-        if let Some(v) = get_env(var) {
-            if !v.is_empty() {
-                return PathBuf::from(v);
-            }
-        }
+    if let Some(v) = get_env("SYS_SENSORS").filter(|v| !v.is_empty()) {
+        return PathBuf::from(v);
     }
-    PathBuf::from("/sys")
+    crate::config::sys_root()
 }
 
 #[derive(Clone, Debug, Default)]

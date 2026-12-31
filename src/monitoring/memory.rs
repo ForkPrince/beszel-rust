@@ -1,3 +1,4 @@
+use crate::config::proc_root;
 use crate::monitoring::cpu::{cgroup_v1_dir, cgroup_v2_dir};
 use std::collections::HashMap;
 use std::fs;
@@ -38,7 +39,7 @@ impl MemInfo {
 }
 
 pub fn read_meminfo() -> Option<MemInfo> {
-    let content = fs::read_to_string("/proc/meminfo").ok()?;
+    let content = fs::read_to_string(proc_root().join("meminfo")).ok()?;
     let mut info = MemInfo::default();
     let mut found = 0u8;
     for line in content.lines() {
@@ -179,7 +180,7 @@ pub fn container_memory_metrics(force_use_cgroup: bool) -> Option<MemoryMetrics>
 
 /// Read ZFS ARC size in bytes from `/proc/spl/kstat/zfs/arcstats`.
 pub fn zfs_arc_size() -> Option<u64> {
-    let raw = fs::read_to_string("/proc/spl/kstat/zfs/arcstats").ok()?;
+    let raw = fs::read_to_string(proc_root().join("spl/kstat/zfs/arcstats")).ok()?;
     for line in raw.lines() {
         let fields: Vec<&str> = line.split_whitespace().collect();
         if fields.len() >= 3 && fields[0] == "size" {
@@ -372,7 +373,7 @@ impl SwapTracker {
         let path = if self.scoped {
             format!("{}/memory.stat", self.cgroup_dir.as_ref()?)
         } else {
-            "/proc/vmstat".to_string()
+            proc_root().join("vmstat").to_string_lossy().into_owned()
         };
         let content = fs::read_to_string(&path).unwrap_or_default();
         let mut cur = parse_swap_sample(&content);

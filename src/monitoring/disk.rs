@@ -1,4 +1,4 @@
-use crate::config::{bytes_to_gigabytes, bytes_to_megabytes, get_env, round_two};
+use crate::config::{bytes_to_gigabytes, bytes_to_megabytes, etc_root, get_env, proc_root, round_two};
 use crate::wire::FsStats;
 use std::collections::{BTreeMap, HashMap};
 use std::ffi::CString;
@@ -97,7 +97,7 @@ pub fn read_diskstats() -> BTreeMap<String, DiskCounter> {
             .collect();
     }
     #[cfg(not(any(target_os = "windows", target_os = "macos")))]
-    fs::read_to_string("/proc/diskstats")
+    fs::read_to_string(proc_root().join("diskstats"))
         .map(|s| parse_diskstats(&s))
         .unwrap_or_default()
 }
@@ -149,8 +149,8 @@ fn parse_mounts() -> Vec<MountEntry> {
     }
     #[cfg(not(any(target_os = "windows", target_os = "macos")))]
     {
-    let content = fs::read_to_string("/proc/self/mounts")
-        .or_else(|_| fs::read_to_string("/proc/mounts"))
+    let content = fs::read_to_string(proc_root().join("self/mounts"))
+        .or_else(|_| fs::read_to_string(proc_root().join("mounts")))
         .unwrap_or_default();
     let mut entries = Vec::new();
     for line in content.lines() {
@@ -213,7 +213,7 @@ pub fn root_mountpoint() -> String {
     }
     #[cfg(not(target_os = "windows"))]
     {
-    if let Ok(content) = fs::read_to_string("/etc/os-release") {
+    if let Ok(content) = fs::read_to_string(etc_root().join("os-release")) {
         if (content.contains("fedora") && content.contains("silverblue"))
             || content.contains("coreos")
             || content.contains("flatcar")

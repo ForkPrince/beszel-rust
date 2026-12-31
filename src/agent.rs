@@ -1,6 +1,8 @@
 //! Runtime agent state, data collection orchestration and request handlers.
 
 use crate::config::{bytes_to_gigabytes, get_env, round_two};
+#[cfg(not(any(target_os = "windows", target_os = "macos")))]
+use crate::config::proc_root;
 use crate::fingerprint::get_fingerprint;
 use crate::monitoring::cpu::CpuCollector;
 use crate::monitoring::disk::DiskCollector;
@@ -678,7 +680,7 @@ fn read_load_avg() -> [f64; 3] {
     #[cfg(not(any(target_os = "windows", target_os = "macos")))]
     {
     let mut out = [0.0; 3];
-    if let Ok(content) = std::fs::read_to_string("/proc/loadavg") {
+    if let Ok(content) = std::fs::read_to_string(proc_root().join("loadavg")) {
         for (i, part) in content.split_whitespace().take(3).enumerate() {
             if let Ok(v) = part.parse::<f64>() {
                 out[i] = round_two(v);
