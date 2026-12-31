@@ -828,7 +828,17 @@ impl DiskCollector {
             }
             stats.fs.inodes_total = 0.0;
             stats.fs.inodes_used = 0.0;
-            let usage = match zfs_usage_override(zfs_usage, &stats.mountpoint) {
+            let zfs = zfs_usage_override(zfs_usage, &stats.mountpoint);
+            if zfs.is_some() {
+                // Datasets have no diskstats entry; Go excludes them from
+                // I/O tracking entirely.
+                stats.fs.disk_read_bytes = 0;
+                stats.fs.disk_write_bytes = 0;
+                stats.fs.total_read = 0;
+                stats.fs.total_write = 0;
+                stats.fs.disk_io_stats = [0.0; 6];
+            }
+            let usage = match zfs {
                 Some((total, used, pct)) => Some((total, used, pct, 0.0, 0.0)),
                 None => statvfs_usage(&stats.mountpoint),
             };
@@ -869,6 +879,14 @@ impl DiskCollector {
         let now = Instant::now();
         let prev_map = self.disk_prev.entry(cache_time_ms).or_default();
         for name in self.fs_names.clone() {
+            if self
+                .fs_stats
+                .get(&name)
+                .map(|stats| zfs_usage.contains_key(&stats.mountpoint))
+                .unwrap_or(false)
+            {
+                continue;
+            }
             let Some(d) = counters.get(&name).cloned() else {
                 continue;
             };
