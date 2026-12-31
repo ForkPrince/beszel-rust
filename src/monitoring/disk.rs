@@ -485,6 +485,22 @@ fn io_time_delta(current: u64, previous: u64) -> u64 {
     }
 }
 
+// ZFS dataset usage from `zfs list`: total is used+avail, because statfs
+// excludes child datasets. Inodes stay zero (allocated on demand).
+fn zfs_usage_override(
+    usage: &HashMap<String, (u64, u64)>,
+    mountpoint: &str,
+) -> Option<(u64, u64, f64)> {
+    let (used, avail) = usage.get(mountpoint)?;
+    let total = used.saturating_add(*avail);
+    let pct = if total > 0 {
+        round_two(*used as f64 / total as f64 * 100.0)
+    } else {
+        0.0
+    };
+    Some((total, *used, pct))
+}
+
 pub struct DiskCollector {
     fs_stats: BTreeMap<String, TrackedFs>,
     fs_names: Vec<String>,
@@ -791,7 +807,11 @@ impl DiskCollector {
         );
     }
 
-    pub fn collect(&mut self, cache_time_ms: u16) -> DiskResult {
+    pub fn collect(
+        &mut self,
+        cache_time_ms: u16,
+        zfs_usage: &HashMap<String, (u64, u64)>,
+    ) -> DiskResult {
         let mut result = DiskResult::default();
         let cache_extra = !self.disk_usage_cache.is_zero()
             && self
@@ -805,7 +825,11 @@ impl DiskCollector {
             }
             stats.fs.inodes_total = 0.0;
             stats.fs.inodes_used = 0.0;
-            match statvfs_usage(&stats.mountpoint) {
+            let usage = match zfs_usage_override(zfs_usage, &stats.mountpoint) {
+                Some((total, used, pct)) => Some((total, used, pct, 0.0, 0.0)),
+                None => statvfs_usage(&stats.mountpoint),
+            };
+            match usage {
                 Some((total, used, pct, inodes_total, inodes_used)) => {
                     stats.fs.disk_total = bytes_to_gigabytes(total);
                     stats.fs.disk_used = bytes_to_gigabytes(used);
@@ -1027,6 +1051,19 @@ mod tests {
             |_| None,
         );
         assert_eq!(key, "sda");
+    }
+
+    #[test]
+    fn zfs_dataset_usage_override() {
+        let mut usage = HashMap::new();
+        usage.insert("/tank".to_string(), (30u64, 70u64));
+        assert_eq!(
+            zfs_usage_override(&usage, "/tank"),
+            Some((100, 30, 30.0))
+        );
+        assert_eq!(zfs_usage_override(&usage, "/other"), None);
+        usage.insert("/empty".to_string(), (0, 0));
+        assert_eq!(zfs_usage_override(&usage, "/empty"), Some((0, 0, 0.0)));
     }
 
     #[cfg(unix)]

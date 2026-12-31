@@ -491,7 +491,8 @@ impl Agent {
             }
         }
 
-        let disk_result = inner.disk.collect(cache_time_ms);
+        let zfs_usage = inner.storage.dataset_usage().await;
+        let disk_result = inner.disk.collect(cache_time_ms, &zfs_usage);
         data.stats.disk_total = disk_result.root_total_gb;
         data.stats.disk_used = disk_result.root_used_gb;
         data.stats.disk_pct = round_two(disk_result.root_pct);
