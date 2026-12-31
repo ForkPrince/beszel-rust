@@ -7,6 +7,7 @@ pub struct MemInfo {
     pub mem_total: u64,
     pub mem_free: u64,
     pub mem_available: u64,
+    pub mem_available_present: bool,
     pub buffers: u64,
     pub cached: u64,
     pub sreclaimable: u64,
@@ -24,14 +25,15 @@ impl MemInfo {
         self.cached.saturating_add(self.sreclaimable)
     }
     pub fn gopsutil_used(&self) -> u64 {
-        if self.mem_available > 0 {
-            self.mem_total.saturating_sub(self.mem_available)
+        // gopsutil: Used = Total - Available, where Available is
+        // MemAvailable when the kernel reports it (even when it is 0
+        // under extreme pressure), else Cached + Free.
+        let available = if self.mem_available_present {
+            self.mem_available
         } else {
-            self.mem_total
-                .saturating_sub(self.mem_free)
-                .saturating_sub(self.buffers)
-                .saturating_sub(self.gopsutil_cached())
-        }
+            self.gopsutil_cached().saturating_add(self.mem_free)
+        };
+        self.mem_total.saturating_sub(available)
     }
 }
 
@@ -43,6 +45,9 @@ pub fn read_meminfo() -> Option<MemInfo> {
         let Some((key, rest)) = line.split_once(':') else {
             continue;
         };
+        if key == "MemAvailable" {
+            info.mem_available_present = true;
+        }
         let slot = match key {
             "MemTotal" => &mut info.mem_total,
             "MemFree" => &mut info.mem_free,
@@ -85,7 +90,7 @@ pub fn calculate_host_memory_usage(v: &MemInfo, htop: bool) -> (u64, u64, u64) {
     let mut cache_buff = cached.min(total);
     cache_buff = cache_buff.saturating_add(v.buffers.min(total.saturating_sub(cache_buff)));
     cache_buff = cache_buff.saturating_sub(v.shmem.min(total));
-    if v.cached == 0 && v.buffers == 0 {
+    if cached == 0 && v.buffers == 0 {
         cache_buff = total.saturating_sub(v.mem_free).saturating_sub(used);
     }
     if htop {

@@ -295,7 +295,9 @@ fn cpu_cgroup_cores(dir: &str) -> f64 {
             cores = q;
         }
     }
-    cores.max(1.0)
+    // Sub-core quotas stay sub-core, like Go: clamping to 1 would halve
+    // the reported usage of a 0.5-core container.
+    cores
 }
 
 pub fn container_cpu_count(force_use_cgroup: bool) -> Option<u32> {
