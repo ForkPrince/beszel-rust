@@ -112,12 +112,14 @@ fn entware_detected() -> bool {
         && Path::new("/opt/etc/init.d/S99beszel-agent").exists()
 }
 
+#[cfg(any(target_os = "linux", test))]
 fn has_other_pid(pidof_output: &str, self_pid: u32) -> bool {
     pidof_output
         .split_whitespace()
         .any(|pid| pid != self_pid.to_string())
 }
 
+#[cfg(target_os = "linux")]
 fn restart_entware() -> bool {
     let output = std::process::Command::new("pidof")
         .arg("beszel-agent")

@@ -1967,6 +1967,7 @@ mod tests {
         assert_eq!(split_zone("example.com"), ("example.com", None));
     }
 
+    #[cfg(not(windows))]
     #[test]
     fn icmp_permission_detection() {
         assert!(icmp_sockets_denied(libc::EPERM, libc::EACCES));
