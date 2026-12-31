@@ -443,6 +443,12 @@ fn zone_scope_id(zone: Option<&str>) -> u32 {
     let Ok(name) = std::ffi::CString::new(zone) else {
         return 0;
     };
+    #[cfg(windows)]
+    {
+        let _ = name;
+        0
+    }
+    #[cfg(not(windows))]
     unsafe { libc::if_nametoindex(name.as_ptr()) }
 }
 
@@ -774,12 +780,26 @@ async fn monitor_icmp(target: &str, ip_version: u8) -> Result<i64, String> {
     }
 }
 
+#[cfg(not(windows))]
 fn icmp_sockets_denied(raw_errno: i32, dgram_errno: i32) -> bool {
     let denied = |e: i32| e == libc::EPERM || e == libc::EACCES;
     denied(raw_errno) && denied(dgram_errno)
 }
 
 fn detect_icmp_mode(is_v6: bool) -> u8 {
+    #[cfg(windows)]
+    {
+        let _ = is_v6;
+        ICMP_EXEC
+    }
+    #[cfg(not(windows))]
+    {
+        detect_icmp_mode_unix(is_v6)
+    }
+}
+
+#[cfg(not(windows))]
+fn detect_icmp_mode_unix(is_v6: bool) -> u8 {
     unsafe {
         let domain = if is_v6 { libc::AF_INET6 } else { libc::AF_INET };
         let proto = if is_v6 {
@@ -792,13 +812,13 @@ fn detect_icmp_mode(is_v6: bool) -> u8 {
             libc::close(raw);
             return ICMP_RAW;
         }
-        let raw_errno = *libc::__errno_location();
+        let raw_errno = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
         let dgram = libc::socket(domain, libc::SOCK_DGRAM, proto);
         if dgram >= 0 {
             libc::close(dgram);
             return ICMP_DGRAM;
         }
-        let dgram_errno = *libc::__errno_location();
+        let dgram_errno = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
         if icmp_sockets_denied(raw_errno, dgram_errno) {
             log::warn!(
                 "ICMP sockets not permitted, using ping command family={} gid={} help=https://beszel.dev/guide/network-monitors#icmp",
@@ -810,6 +830,7 @@ fn detect_icmp_mode(is_v6: bool) -> u8 {
     ICMP_EXEC
 }
 
+#[cfg(not(windows))]
 fn checksum(data: &[u8]) -> u16 {
     let mut sum = 0u32;
     let mut chunks = data.chunks_exact(2);
@@ -825,6 +846,7 @@ fn checksum(data: &[u8]) -> u16 {
     !(sum as u16)
 }
 
+#[cfg(not(windows))]
 fn build_echo_packet(is_v6: bool, id: u16, seq: u16, token: &[u8; 16]) -> Vec<u8> {
     let mut packet = Vec::with_capacity(24);
     packet.push(if is_v6 { 128 } else { 8 });
@@ -840,6 +862,7 @@ fn build_echo_packet(is_v6: bool, id: u16, seq: u16, token: &[u8; 16]) -> Vec<u8
     packet
 }
 
+#[cfg(not(windows))]
 fn native_icmp_probe(
     ip: IpAddr,
     scope_id: u32,
@@ -869,7 +892,7 @@ fn native_icmp_probe(
             // bind to ephemeral port so we can use the assigned ping-socket id
             let rc = if is_v6 {
                 let mut addr: libc::sockaddr_in6 = unsafe { std::mem::zeroed() };
-                addr.sin6_family = libc::AF_INET6 as u16;
+                addr.sin6_family = libc::AF_INET6 as _;
                 unsafe {
                     libc::bind(
                         fd,
@@ -879,7 +902,7 @@ fn native_icmp_probe(
                 }
             } else {
                 let mut addr: libc::sockaddr_in = unsafe { std::mem::zeroed() };
-                addr.sin_family = libc::AF_INET as u16;
+                addr.sin_family = libc::AF_INET as _;
                 unsafe {
                     libc::bind(
                         fd,
@@ -915,7 +938,7 @@ fn native_icmp_probe(
         let sent = unsafe {
             if is_v6 {
                 let mut addr: libc::sockaddr_in6 = std::mem::zeroed();
-                addr.sin6_family = libc::AF_INET6 as u16;
+                addr.sin6_family = libc::AF_INET6 as _;
                 if let IpAddr::V6(v6) = ip {
                     addr.sin6_addr.s6_addr = v6.octets();
                 }
@@ -930,7 +953,7 @@ fn native_icmp_probe(
                 )
             } else {
                 let mut addr: libc::sockaddr_in = std::mem::zeroed();
-                addr.sin_family = libc::AF_INET as u16;
+                addr.sin_family = libc::AF_INET as _;
                 if let IpAddr::V4(v4) = ip {
                     addr.sin_addr.s_addr = u32::from_ne_bytes(v4.octets());
                 }
@@ -1044,6 +1067,16 @@ fn ping_time_value(output: &str) -> Option<String> {
     None
 }
 
+#[cfg(windows)]
+fn native_icmp_probe(
+    _ip: IpAddr,
+    _scope_id: u32,
+    _raw: bool,
+    _timeout: Duration,
+) -> Result<i64, String> {
+    Err("native ICMP is not supported on Windows".to_string())
+}
+
 fn parse_ping_response(output: &str) -> Result<i64, String> {
     let raw = ping_time_value(output)
         .ok_or_else(|| "ping output contains no round-trip time".to_string())?;
@@ -1058,10 +1091,19 @@ fn parse_ping_response(output: &str) -> Result<i64, String> {
 
 async fn monitor_icmp_exec(target: &str, is_v6: bool) -> Result<i64, String> {
     let family = if is_v6 { "-6" } else { "-4" };
+    let (program, args): (&str, Vec<&str>) = if cfg!(windows) {
+        ("ping", vec![family, "-n", "1", "-w", "3000", target])
+    } else if cfg!(target_os = "macos") && is_v6 {
+        ("ping6", vec!["-n", "-c", "1", target])
+    } else if cfg!(target_os = "macos") {
+        ("ping", vec!["-n", "-c", "1", target])
+    } else {
+        ("ping", vec![family, "-n", "-c", "1", target])
+    };
     let output = tokio::time::timeout(
         Duration::from_secs(3),
-        tokio::process::Command::new("ping")
-            .args([family, "-n", "-c", "1", target])
+        tokio::process::Command::new(program)
+            .args(&args)
             .env("LC_ALL", "C")
             .stdin(std::process::Stdio::null())
             .output(),
@@ -1173,10 +1215,8 @@ async fn check_cert(target: &str, ip_version: u8) -> Result<CertInfo, String> {
         }
     }
     let tcp = tcp.ok_or_else(|| last_err.if_empty("certificate connection failed"))?;
-    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
-    let mut config = rustls::ClientConfig::builder_with_provider(Arc::new(
-        rustls::crypto::aws_lc_rs::default_provider(),
-    ))
+    let _ = crate::tls_provider().install_default();
+    let mut config = rustls::ClientConfig::builder_with_provider(std::sync::Arc::new(crate::tls_provider()))
     .with_safe_default_protocol_versions()
     .map_err(|e| e.to_string())?
     .dangerous()

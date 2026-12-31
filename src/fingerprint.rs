@@ -47,6 +47,14 @@ pub fn hash_fingerprint(material: &str) -> String {
 /// Read a host identifier from common Linux sources. Mirrors the behavior of
 /// gopsutil's `host.HostID` closely enough for stable fingerprints.
 fn host_id() -> Option<String> {
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
+    {
+        if let Some(id) = crate::monitoring::platform::host_id() {
+            if !id.chars().all(|c| c == '0' || c == '-') {
+                return Some(id);
+            }
+        }
+    }
     for path in [
         "/sys/class/dmi/id/product_uuid",
         "/etc/machine-id",

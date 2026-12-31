@@ -16,6 +16,7 @@ pub fn env_bool(key: &str) -> bool {
 }
 
 pub fn http_client_builder() -> reqwest::ClientBuilder {
+    crate::install_tls_provider();
     let mut builder = reqwest::Client::builder().no_proxy();
     let no_proxy = ["NO_PROXY", "no_proxy"]
         .iter()
@@ -171,6 +172,17 @@ pub fn get_data_dir(explicit: &[String]) -> Result<PathBuf, String> {
             candidates.push(PathBuf::from(dir));
         }
     }
+    #[cfg(target_os = "windows")]
+    {
+        for var in ["APPDATA", "LOCALAPPDATA"] {
+            if let Ok(dir) = env::var(var) {
+                if !dir.is_empty() {
+                    candidates.push(Path::new(&dir).join("beszel-agent"));
+                }
+            }
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
     candidates.push(PathBuf::from("/var/lib/beszel-agent"));
     if let Ok(home) = env::var("HOME") {
         if !home.is_empty() {
@@ -242,7 +254,7 @@ pub fn get_network(addr: &str) -> String {
             return network;
         }
     }
-    if addr.starts_with('/') {
+    if addr.starts_with('/') && cfg!(unix) {
         "unix".to_string()
     } else {
         "tcp".to_string()

@@ -265,6 +265,7 @@ pub struct WiFi {
     pub ssid: String,
     pub signal: Option<f64>,
     pub ap: bool,
+    pub profile: String,
 }
 
 impl WiFi {
@@ -277,6 +278,7 @@ impl WiFi {
         if self.ap {
             pairs.push((2, boolv(true)));
         }
+        push_text(&mut pairs, 3, &self.profile);
         map(pairs)
     }
 }
@@ -2069,8 +2071,10 @@ mod tests {
             ssid: "HomeNet".into(),
             signal: Some(-65.0),
             ap: true,
+            profile: "Home".into(),
         }
         .to_value();
         assert_eq!(map_get(&wifi, 2), Some(&boolv(true)));
+        assert_eq!(map_get(&wifi, 3), Some(&text("Home")));
     }
 }

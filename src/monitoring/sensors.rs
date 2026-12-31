@@ -396,6 +396,32 @@ impl SensorCollector {
     }
 
     pub fn collect(&self) -> SensorResult {
+        #[cfg(any(target_os = "windows", target_os = "macos"))]
+        {
+            let mut result = SensorResult::default();
+            if !self.skip_collection {
+                for (name, value) in crate::monitoring::platform::temperatures() {
+                    if !self.sensors_filter.allows(&name) {
+                        continue;
+                    }
+                    if self.skip_gpu && is_gpu_key(&name) {
+                        continue;
+                    }
+                    if self.primary_sensor.is_empty() {
+                        result.dashboard_temp = result.dashboard_temp.max(value);
+                    } else if self.primary_sensor == name {
+                        result.dashboard_temp = value;
+                    }
+                    result.temperatures.insert(name, value);
+                }
+            }
+            let (batteries, battery) = crate::monitoring::platform::battery();
+            result.battery = battery;
+            result.batteries = batteries;
+            return result;
+        }
+        #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+        {
         let mut result = SensorResult::default();
         let (temp_list, fan_list) = self.discovery();
         if !self.skip_collection {
@@ -453,6 +479,7 @@ impl SensorCollector {
         result.battery = battery;
         result.batteries = batteries;
         result
+        }
     }
 }
 

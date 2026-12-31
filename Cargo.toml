@@ -16,7 +16,7 @@ path = "src/lib.rs"
 
 [dependencies]
 tokio = { version = "1", default-features = false, features = ["rt-multi-thread", "macros", "net", "time", "sync", "signal", "process", "fs", "io-util"] }
-tokio-tungstenite = { version = "0.30", features = ["rustls-tls-webpki-roots", "url"] }
+tokio-tungstenite = { version = "0.30", default-features = false, features = ["connect", "handshake", "rustls-tls-webpki-roots", "url"] }
 futures-util = "0.3"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -24,18 +24,24 @@ ciborium = "0.2"
 clap = "4"
 russh = { version = "0.66", default-features = false, features = ["ring", "key-rsa", "key-ecdsa", "cipher-aes-gcm", "cipher-aes-ctr", "cipher-aes-cbc", "kex-ecdh", "kex-mlkem", "hash-sha1"] }
 ssh-key = { version = "0.7", features = ["ed25519", "rsa", "p256", "std"] }
-reqwest = { version = "0.13", default-features = false, features = ["json", "rustls", "http2", "stream"] }
+reqwest = { version = "0.13", default-features = false, features = ["json", "rustls-no-provider", "http2", "stream"] }
 sha2 = "0.11"
 libc = "0.2"
 log = "0.4"
 env_logger = { version = "0.11", default-features = false }
 rand = "0.9"
 url = "2"
-rustls = "0.23"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
 rustls-pemfile = "2"
 rustls-native-certs = "0.8"
-tokio-rustls = "0.26"
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12", "logging"] }
 getrandom = "0.4"
+
+[target.'cfg(any(target_os = "windows", target_os = "macos"))'.dependencies]
+sysinfo = { version = "0.38", default-features = false, features = ["component", "disk", "network", "system"] }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_NetworkManagement_WiFi", "Win32_NetworkManagement_IpHelper", "Win32_NetworkManagement_Ndis", "Win32_System_Power", "Win32_System_LibraryLoader", "Win32_System_Registry"] }
 
 [dev-dependencies]
 tempfile = "3"

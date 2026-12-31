@@ -473,13 +473,27 @@ mod nvml {
         fn drop(&mut self) {
             unsafe {
                 (self.shutdown)();
+                #[cfg(not(windows))]
                 libc::dlclose(self.handle);
+                #[cfg(windows)]
+                {
+                    use windows_sys::Win32::Foundation::FreeLibrary;
+                    FreeLibrary(self.handle as _);
+                }
             }
         }
     }
 
     fn sym<T>(handle: *mut c_void, name: &str) -> Result<T, String> {
         let c_name = CString::new(name).unwrap();
+        #[cfg(windows)]
+        let ptr = unsafe {
+            use windows_sys::Win32::System::LibraryLoader::GetProcAddress;
+            GetProcAddress(handle as _, c_name.as_ptr() as *const u8)
+                .map(|f| f as *mut c_void)
+                .unwrap_or(std::ptr::null_mut())
+        };
+        #[cfg(not(windows))]
         let ptr = unsafe { libc::dlsym(handle, c_name.as_ptr()) };
         if ptr.is_null() {
             return Err(format!("missing NVML symbol {name}"));
@@ -488,10 +502,23 @@ mod nvml {
     }
 
     fn load() -> Result<Lib, String> {
-        let name = CString::new("libnvidia-ml.so.1").unwrap();
-        let handle = unsafe { libc::dlopen(name.as_ptr(), libc::RTLD_NOW | libc::RTLD_GLOBAL) };
+        #[cfg(windows)]
+        let handle = unsafe {
+            use windows_sys::Win32::System::LibraryLoader::LoadLibraryA;
+            LoadLibraryA(b"nvml.dll\0".as_ptr()) as *mut c_void
+        };
+        #[cfg(not(windows))]
+        let handle = unsafe {
+            let name = CString::new(if cfg!(target_os = "macos") {
+                "libnvidia-ml.dylib"
+            } else {
+                "libnvidia-ml.so.1"
+            })
+            .unwrap();
+            libc::dlopen(name.as_ptr(), libc::RTLD_NOW | libc::RTLD_GLOBAL)
+        };
         if handle.is_null() {
-            return Err("failed to load libnvidia-ml.so.1".to_string());
+            return Err("failed to load NVML library".to_string());
         }
         let (memory_v2, device_get_memory_info) = match sym::<
             unsafe extern "C" fn(Device, *mut c_void) -> NvmlReturn,

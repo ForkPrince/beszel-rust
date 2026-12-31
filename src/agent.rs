@@ -187,6 +187,11 @@ impl Agent {
                 let mut inner = inner_docker.lock().await;
                 inner.docker.mark_podman(podman);
                 inner.details.podman = podman;
+                if cfg!(any(target_os = "windows", target_os = "macos")) {
+                    inner.info.podman = podman;
+                    inner.details_dirty = true;
+                    return;
+                }
                 if !host_os.is_empty() {
                     inner.details.os_name = host_os;
                 }
@@ -650,6 +655,12 @@ impl Agent {
 }
 
 fn read_load_avg() -> [f64; 3] {
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
+    {
+        return crate::monitoring::platform::load_average();
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    {
     let mut out = [0.0; 3];
     if let Ok(content) = std::fs::read_to_string("/proc/loadavg") {
         for (i, part) in content.split_whitespace().take(3).enumerate() {
@@ -659,6 +670,7 @@ fn read_load_avg() -> [f64; 3] {
         }
     }
     out
+    }
 }
 
 fn json_to_cbor(value: &serde_json::Value) -> Value {

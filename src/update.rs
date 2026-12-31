@@ -17,11 +17,15 @@ const DEFAULT_BASE_URL: &str = "https://github.com/ForkPrince/beszel-rust/releas
 
 /// Release asset name for this architecture, matching the CI matrix.
 pub fn asset_name() -> Option<&'static str> {
-    match std::env::consts::ARCH {
-        "x86_64" => Some("beszel-agent-linux-amd64"),
-        "aarch64" => Some("beszel-agent-linux-arm64"),
-        "arm" => Some("beszel-agent-linux-arm"),
-        "riscv64" => Some("beszel-agent-linux-riscv64"),
+    match (std::env::consts::OS, std::env::consts::ARCH) {
+        ("linux", "x86_64") => Some("beszel-agent-linux-amd64"),
+        ("linux", "aarch64") => Some("beszel-agent-linux-arm64"),
+        ("linux", "arm") => Some("beszel-agent-linux-arm"),
+        ("linux", "riscv64") => Some("beszel-agent-linux-riscv64"),
+        ("windows", "x86_64") => Some("beszel-agent-windows-amd64.exe"),
+        ("windows", "aarch64") => Some("beszel-agent-windows-arm64.exe"),
+        ("macos", "aarch64") => Some("beszel-agent-darwin-arm64"),
+        ("macos", "x86_64") => Some("beszel-agent-darwin-amd64"),
         _ => None,
     }
 }
@@ -139,6 +143,58 @@ fn restart_entware() -> bool {
 }
 
 fn restart_service() {
+    #[cfg(target_os = "windows")]
+    {
+        let run = |args: &[&str]| {
+            std::process::Command::new("sc.exe")
+                .args(args)
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false)
+        };
+        if run(&["query", "beszel-agent"]) {
+            println!("Restarting beszel-agent service via Windows service manager…");
+            if run(&["stop", "beszel-agent"]) && run(&["start", "beszel-agent"]) {
+                println!("Service restarted successfully");
+            } else {
+                eprintln!("Warning: failed to restart service. Please restart it manually.");
+            }
+        }
+        return;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let label = "com.beszel.agent";
+        let domain = format!("gui/{}", unsafe { libc::getuid() });
+        let target = format!("{domain}/{label}");
+        let loaded = std::process::Command::new("launchctl")
+            .args(["print", &target])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        if loaded {
+            println!("Restarting {label} via launchd…");
+            let ok = std::process::Command::new("launchctl")
+                .args(["kickstart", "-k", &target])
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false);
+            if ok {
+                println!("Service restarted successfully");
+            } else {
+                eprintln!("Warning: failed to restart service. Please restart it manually.");
+            }
+        }
+        return;
+    }
+    #[cfg(target_os = "linux")]
+    {
     // Only restart a service that is actually running, like upstream.
     let run = |cmd: &str, args: &[&str]| {
         std::process::Command::new(cmd)
@@ -169,6 +225,7 @@ fn restart_service() {
         } else {
             eprintln!("Warning: failed to restart service. Please restart it manually.");
         }
+    }
     }
 }
 
@@ -209,7 +266,11 @@ pub async fn update(use_mirror: bool) -> Result<bool, String> {
     // Stage next to the executable so the final rename is atomic and
     // on the same filesystem.
     let dir = exe.parent().unwrap_or(Path::new("."));
-    let staged: PathBuf = dir.join(format!(".beszel-agent.update.{}", std::process::id()));
+    let staged: PathBuf = dir.join(format!(
+        ".beszel-agent.update.{}{}",
+        std::process::id(),
+        if cfg!(windows) { ".exe" } else { "" }
+    ));
     let result = (|| -> Result<(), String> {
         std::fs::write(&staged, &binary).map_err(|e| {
             format!(
@@ -237,6 +298,19 @@ pub async fn update(use_mirror: bool) -> Result<bool, String> {
             ));
         }
         println!("Updating to {}…", version.trim());
+        #[cfg(windows)]
+        {
+            let old = exe.with_extension("exe.old");
+            let _ = std::fs::remove_file(&old);
+            std::fs::rename(&exe, &old)
+                .map_err(|e| format!("cannot move {} aside: {e}", exe.display()))?;
+            if let Err(e) = std::fs::rename(&staged, &exe) {
+                let _ = std::fs::rename(&old, &exe);
+                return Err(format!("cannot replace {}: {e}", exe.display()));
+            }
+            let _ = std::fs::remove_file(&old);
+        }
+        #[cfg(not(windows))]
         std::fs::rename(&staged, &exe)
             .map_err(|e| format!("cannot replace {}: {e}", exe.display()))?;
         Ok(())
@@ -246,8 +320,7 @@ pub async fn update(use_mirror: bool) -> Result<bool, String> {
     }
     result?;
 
-    // Best-effort ownership/SELinux fixups, mirroring upstream.
-    if !entware_detected() {
+    if cfg!(target_os = "linux") && !entware_detected() {
         let _ = std::process::Command::new("chown")
             .arg("beszel:beszel")
             .arg(&exe)
@@ -255,6 +328,7 @@ pub async fn update(use_mirror: bool) -> Result<bool, String> {
             .stderr(std::process::Stdio::null())
             .status();
     }
+    #[cfg(target_os = "linux")]
     let _ = std::process::Command::new("restorecon")
         .arg(&exe)
         .stdout(std::process::Stdio::null())

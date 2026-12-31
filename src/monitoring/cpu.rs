@@ -444,6 +444,22 @@ impl CpuCollector {
     /// read+parse (previously collect() and per_core_usage() each did
     /// their own, doubling the cost of the hottest collector).
     pub fn collect_with_cores(&mut self, cache_time_ms: u16) -> (CpuMetrics, Vec<u8>) {
+        #[cfg(any(target_os = "windows", target_os = "macos"))]
+        {
+            let _ = cache_time_ms;
+            let (total, cores) = crate::monitoring::platform::cpu_usage();
+            let total = clamp_percent(total);
+            return (
+                CpuMetrics {
+                    total,
+                    idle: clamp_percent(100.0 - total),
+                    ..Default::default()
+                },
+                cores,
+            );
+        }
+        #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+        {
         if let Some(metrics) = self.cgroup_metrics(cache_time_ms) {
             return (metrics, Vec::new());
         }
@@ -471,6 +487,7 @@ impl CpuCollector {
         }
         self.last_cores.insert(cache_time_ms, current_cores);
         (metrics, usage)
+        }
     }
 
     pub fn per_core_usage(&mut self, cache_time_ms: u16) -> Vec<u8> {

@@ -9,9 +9,9 @@ live in their own repositories.
 
 ## Install
 
-Static Linux amd64, arm64, armv7 and riscv64 builds (glibc and musl) are
-published to the
-rolling `latest` release. Install or update with:
+Static Linux amd64, arm64, armv7 and riscv64 builds (glibc and musl), plus
+Windows amd64/arm64 (`.exe`) and macOS arm64/amd64 builds, are published to
+the rolling `latest` release. On Linux, install or update with:
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/ForkPrince/beszel-rust/main/scripts/install.sh | sudo sh -s -- -k "ssh-ed25519 AAAA... hub"
@@ -22,6 +22,15 @@ Add `-t "$TOKEN" -url http://hub.example.com:8090` for WebSocket setups,
 self-updates from the rolling `latest` release (checksum-verified). Re-running
 the script updates the binary and preserves the existing configuration in
 `/opt/beszel-agent/env`.
+
+On Windows, download `beszel-agent-windows-amd64.exe` (or `-arm64.exe`) from
+the `latest` release and run it with `-k "ssh-ed25519 AAAA... hub"`, or
+register it as a service named `beszel-agent` (for example with `sc.exe
+create beszel-agent binPath= "C:\beszel-agent\beszel-agent.exe -k ..."`)
+so `beszel-agent update` can restart it. On macOS, download
+`beszel-agent-darwin-arm64` (Apple silicon) or `-amd64` (Intel), make it
+executable, and run it the same way; a launchd job labelled
+`com.beszel.agent` is restarted by `beszel-agent update` when present.
 
 ## Docker
 
@@ -109,6 +118,9 @@ precedence over the unprefixed ones.
 - None on Linux. `BESZEL_AGENT_ALL_PROXY` / `ALL_PROXY` (socks5/socks5h, with
   `NO_PROXY` bypass) is honoured for the hub WebSocket connection, matching
   the Go agent.
+- Windows temperature/fan sensors do not use the Go agent's
+  LibreHardwareMonitor helper; only sensors exposed by the OS are reported,
+  and SMART needs a `smartctl.exe` on `PATH` (none is embedded).
 
 ## License
 

@@ -1,17 +1,28 @@
 //! Host metric collectors for Linux.
 
+#[cfg_attr(not(target_os = "linux"), allow(dead_code, unused_imports, unused_variables))]
 pub mod cpu;
+#[cfg_attr(not(target_os = "linux"), allow(dead_code, unused_imports, unused_variables))]
 pub mod disk;
 pub mod docker;
 pub mod gpu;
+#[cfg_attr(not(target_os = "linux"), allow(dead_code, unused_imports, unused_variables))]
 pub mod memory;
+#[cfg_attr(target_os = "windows", allow(dead_code))]
 pub mod monitors;
+#[cfg_attr(not(target_os = "linux"), allow(dead_code, unused_imports, unused_variables))]
 pub mod network;
 pub mod packages;
+#[cfg(any(target_os = "windows", target_os = "macos"))]
+#[cfg_attr(target_os = "windows", allow(dead_code))]
+pub mod platform;
 pub mod proxmox;
+#[cfg_attr(not(target_os = "linux"), allow(dead_code, unused_imports, unused_variables))]
 pub mod sensors;
 pub mod smart;
+#[cfg_attr(not(target_os = "linux"), allow(dead_code, unused_imports, unused_variables))]
 pub mod storage;
+#[cfg_attr(not(target_os = "linux"), allow(dead_code, unused_imports, unused_variables))]
 pub mod system;
 pub mod systemd;
 

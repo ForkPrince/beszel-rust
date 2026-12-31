@@ -27,6 +27,8 @@ fn init_logging() {
         .filter_level(filter)
         .format(|buf, record| {
             use std::io::Write;
+            #[cfg(not(windows))]
+            {
             let now = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 // time_t is c_long: i32 on 32-bit targets (armv7).
@@ -47,6 +49,38 @@ fn init_logging() {
                 record.level(),
                 record.args()
             )
+            }
+            #[cfg(windows)]
+            {
+                let secs = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0);
+                let days = (secs / 86_400) as i64;
+                let tod = secs % 86_400;
+                let z = days + 719_468;
+                let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+                let doe = z - era * 146_097;
+                let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+                let y = yoe + era * 400;
+                let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+                let mp = (5 * doy + 2) / 153;
+                let day = doy - (153 * mp + 2) / 5 + 1;
+                let month = if mp < 10 { mp + 3 } else { mp - 9 };
+                let year = if month <= 2 { y + 1 } else { y };
+                writeln!(
+                    buf,
+                    "{:04}/{:02}/{:02} {:02}:{:02}:{:02} {} {}",
+                    year,
+                    month,
+                    day,
+                    tod / 3600,
+                    tod % 3600 / 60,
+                    tod % 60,
+                    record.level(),
+                    record.args()
+                )
+            }
         })
         .try_init();
 }
@@ -233,6 +267,7 @@ async fn run_agent(options: ServerOptions) -> Result<(), String> {
 }
 
 fn main() {
+    beszel_agent::install_tls_provider();
     init_logging();
     let raw_args: Vec<String> = std::env::args().collect();
     let args = preprocess_args(raw_args);

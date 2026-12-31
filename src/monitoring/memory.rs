@@ -215,10 +215,34 @@ impl MemoryCollector {
     }
 
     pub fn swap_io(&mut self, cache_time_ms: u16) -> Option<[u64; 2]> {
+        if cfg!(not(target_os = "linux")) {
+            let _ = cache_time_ms;
+            return None;
+        }
         self.swap_tracker.update(cache_time_ms, self.force_cgroup)
     }
 
     pub fn collect(&self) -> Option<MemoryStats> {
+        #[cfg(any(target_os = "windows", target_os = "macos"))]
+        {
+            let (total, used, cache_buff, swap_total, swap_used) =
+                crate::monitoring::platform::memory()?;
+            return Some(MemoryStats {
+                total,
+                used,
+                cache_buff,
+                arc: 0,
+                swap_total,
+                swap_used,
+                mem_pct: if total > 0 {
+                    crate::config::round_two(used as f64 / total as f64 * 100.0)
+                } else {
+                    0.0
+                },
+            });
+        }
+        #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+        {
         let v = read_meminfo()?;
         let mut swap_total = v.swap_total;
         let mut swap_free = v.swap_free;
@@ -259,6 +283,7 @@ impl MemoryCollector {
             swap_used,
             mem_pct,
         })
+        }
     }
 }
 
@@ -352,7 +377,10 @@ impl SwapTracker {
         if seconds <= 0.0 {
             return None;
         }
+        #[cfg(unix)]
         let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+        #[cfg(not(unix))]
+        let page_size = 4096;
         let page_size = if page_size > 0 {
             page_size as f64
         } else {

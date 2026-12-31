@@ -285,9 +285,7 @@ fn native_tls_config() -> Option<rustls::ClientConfig> {
     if added == 0 {
         return None;
     }
-    rustls::ClientConfig::builder_with_provider(Arc::new(
-        rustls::crypto::aws_lc_rs::default_provider(),
-    ))
+    rustls::ClientConfig::builder_with_provider(std::sync::Arc::new(crate::tls_provider()))
     .with_safe_default_protocol_versions()
     .ok()
     .map(|builder| builder.with_root_certificates(roots).with_no_client_auth())

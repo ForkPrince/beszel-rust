@@ -5,8 +5,29 @@ use std::fs;
 use std::time::Duration;
 
 pub const OS_LINUX: u8 = 0;
+pub const OS_DARWIN: u8 = 1;
+pub const OS_WINDOWS: u8 = 2;
+
+pub fn os_id() -> u8 {
+    if cfg!(target_os = "macos") {
+        OS_DARWIN
+    } else if cfg!(target_os = "windows") {
+        OS_WINDOWS
+    } else {
+        OS_LINUX
+    }
+}
 
 pub fn hostname() -> String {
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
+    {
+        let name = crate::monitoring::platform::hostname();
+        if !name.is_empty() {
+            return name;
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
     let mut buf = [0u8; 256];
     let rc = unsafe { libc::gethostname(buf.as_mut_ptr() as *mut libc::c_char, buf.len()) };
     if rc == 0 {
@@ -18,9 +39,18 @@ pub fn hostname() -> String {
     fs::read_to_string("/etc/hostname")
         .map(|s| s.trim().to_string())
         .unwrap_or_default()
+    }
+    #[cfg(target_os = "windows")]
+    String::new()
 }
 
 pub fn kernel_version() -> String {
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
+    {
+        return crate::monitoring::platform::kernel_version();
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    {
     let mut uts: libc::utsname = unsafe { std::mem::zeroed() };
     if unsafe { libc::uname(&mut uts) } == 0 {
         let bytes: Vec<u8> = uts
@@ -34,9 +64,16 @@ pub fn kernel_version() -> String {
     fs::read_to_string("/proc/sys/kernel/osrelease")
         .map(|s| s.trim().to_string())
         .unwrap_or_default()
+    }
 }
 
 pub fn arch() -> String {
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
+    {
+        return crate::monitoring::platform::arch();
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    {
     let mut uts: libc::utsname = unsafe { std::mem::zeroed() };
     if unsafe { libc::uname(&mut uts) } == 0 {
         let bytes: Vec<u8> = uts
@@ -48,9 +85,16 @@ pub fn arch() -> String {
         return String::from_utf8_lossy(&bytes).to_string();
     }
     std::env::consts::ARCH.to_string()
+    }
 }
 
 pub fn os_pretty_name() -> String {
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
+    {
+        return crate::monitoring::platform::os_name();
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    {
     if let Ok(content) = fs::read_to_string("/etc/os-release") {
         for line in content.lines() {
             if let Some(rest) = line.strip_prefix("PRETTY_NAME=") {
@@ -59,6 +103,7 @@ pub fn os_pretty_name() -> String {
         }
     }
     String::new()
+    }
 }
 
 pub struct CpuInfoSummary {
@@ -69,6 +114,18 @@ pub struct CpuInfoSummary {
 }
 
 pub fn cpu_summary() -> CpuInfoSummary {
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
+    {
+        let (cores, logical) = crate::monitoring::platform::cpu_counts();
+        return CpuInfoSummary {
+            model: crate::monitoring::platform::cpu_brand(),
+            logical,
+            cores,
+            sockets: if cfg!(target_os = "windows") { 1 } else { 0 },
+        };
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    {
     let content = fs::read_to_string("/proc/cpuinfo").unwrap_or_default();
     let mut model = String::new();
     let mut logical = 0i64;
@@ -164,6 +221,7 @@ pub fn cpu_summary() -> CpuInfoSummary {
         cores,
         sockets,
     }
+    }
 }
 
 pub fn cpu_model() -> String {
@@ -171,6 +229,12 @@ pub fn cpu_model() -> String {
 }
 
 pub fn uptime() -> u64 {
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
+    {
+        return crate::monitoring::platform::uptime();
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    {
     if let Ok(content) = fs::read_to_string("/proc/uptime") {
         if let Some(first) = content.split_whitespace().next() {
             if let Ok(secs) = first.parse::<f64>() {
@@ -185,9 +249,15 @@ pub fn uptime() -> u64 {
         return info.uptime.max(0) as u64;
     }
     0
+    }
 }
 
 pub fn memory_total() -> u64 {
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
+    {
+        return crate::monitoring::platform::memory_total();
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
     crate::monitoring::memory::read_meminfo()
         .map(|m| m.mem_total)
         .unwrap_or(0)
@@ -230,7 +300,7 @@ pub fn collect_details(force_use_cgroup: bool) -> Details {
         cores,
         threads,
         cpu_model: cpu.model,
-        os: OS_LINUX,
+        os: os_id(),
         os_name: os_pretty_name(),
         arch: arch(),
         podman: false,
@@ -250,7 +320,7 @@ pub fn base_info(agent_version: &str) -> Info {
         threads: cpu.logical,
         cpu_model: cpu.model,
         agent_version: agent_version.to_string(),
-        os: OS_LINUX,
+        os: os_id(),
         root_disk_name: String::new(),
         ..Default::default()
     }
@@ -425,6 +495,9 @@ fn parse_assoc_rssi(out: &str) -> Option<f64> {
 
 pub fn collect_wifi_aps() -> BTreeMap<String, WiFi> {
     let mut results = BTreeMap::new();
+    if cfg!(not(target_os = "linux")) {
+        return results;
+    }
     if get_env("SKIP_WIFI").map(|v| v == "true").unwrap_or(false) || !has_iwinfo() {
         return results;
     }
@@ -442,6 +515,7 @@ pub fn collect_wifi_aps() -> BTreeMap<String, WiFi> {
                 ssid,
                 signal,
                 ap: true,
+                profile: String::new(),
             },
         );
     }

@@ -87,6 +87,9 @@ pub struct SystemdManager {
 
 impl SystemdManager {
     pub async fn new() -> Option<Self> {
+        if cfg!(not(target_os = "linux")) {
+            return None;
+        }
         if get_env("SKIP_SYSTEMD")
             .map(|v| v == "true")
             .unwrap_or(false)
@@ -494,11 +497,18 @@ fn unix_now_usec() -> i64 {
 }
 
 fn monotonic_now_usec() -> i64 {
+    #[cfg(windows)]
+    {
+        return unix_now_usec();
+    }
+    #[cfg(not(windows))]
+    {
     let mut ts: libc::timespec = unsafe { std::mem::zeroed() };
     if unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) } != 0 {
         return 0;
     }
     ts.tv_sec as i64 * 1_000_000 + ts.tv_nsec as i64 / 1_000
+    }
 }
 
 fn parse_systemd_span(value: &str) -> Option<u64> {
@@ -638,6 +648,12 @@ fn parse_systemd_date(value: &str) -> Option<i64> {
     if tz == "UTC" || tz == "GMT" {
         return Some(naive_secs * 1_000_000);
     }
+    #[cfg(windows)]
+    {
+        return Some(naive_secs * 1_000_000);
+    }
+    #[cfg(not(windows))]
+    {
     let mut tm: libc::tm = unsafe { std::mem::zeroed() };
     tm.tm_year = (year - 1900) as i32;
     tm.tm_mon = (month - 1) as i32;
@@ -651,6 +667,7 @@ fn parse_systemd_date(value: &str) -> Option<i64> {
         return None;
     }
     Some(secs as i64 * 1_000_000)
+    }
 }
 
 fn timer_usec(value: Option<&String>) -> Option<i64> {

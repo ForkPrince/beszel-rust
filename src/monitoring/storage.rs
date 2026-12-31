@@ -982,6 +982,11 @@ struct DevInfoArgs {
 }
 
 fn btrfs_fs_info(path: &str) -> Option<FsInfoArgs> {
+    if cfg!(not(target_os = "linux")) {
+        return None;
+    }
+    #[cfg(target_os = "linux")]
+    {
     if path.is_empty() {
         return None;
     }
@@ -1005,9 +1010,22 @@ fn btrfs_fs_info(path: &str) -> Option<FsInfoArgs> {
     } else {
         None
     }
+    }
+    #[cfg(not(target_os = "linux"))]
+    None
 }
 
 fn btrfs_dev_info(path: &str, devid: u64) -> Result<(u64, bool), std::io::Error> {
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (path, devid);
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "btrfs is not supported on this platform",
+        ));
+    }
+    #[cfg(target_os = "linux")]
+    {
     if path.is_empty() {
         return Err(std::io::Error::new(
             std::io::ErrorKind::NotFound,
@@ -1044,6 +1062,7 @@ fn btrfs_dev_info(path: &str, devid: u64) -> Result<(u64, bool), std::io::Error>
     let name = &args.path[..end];
     let missing = name.is_empty() || name.starts_with(b"<missing");
     Ok((args.total_bytes, missing))
+    }
 }
 
 pub fn btrfs_mount_id(path: &str) -> String {
@@ -1074,6 +1093,16 @@ pub fn btrfs_mount_id(path: &str) -> String {
 }
 
 fn statfs_usage(path: &str) -> Result<(u64, u64), std::io::Error> {
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = path;
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "btrfs is not supported on this platform",
+        ));
+    }
+    #[cfg(target_os = "linux")]
+    {
     if path.is_empty() {
         return Err(std::io::Error::new(
             std::io::ErrorKind::NotFound,
@@ -1100,6 +1129,7 @@ fn statfs_usage(path: &str) -> Result<(u64, u64), std::io::Error> {
     let used = blocks.saturating_sub(blocks.min(bfree)) * block_size;
     let avail = blocks.min(bavail) * block_size;
     Ok((used, avail))
+    }
 }
 
 fn read_trim(path: &Path) -> String {
@@ -1366,7 +1396,7 @@ fn read_btrfs_devices_ioctl(
         let dev_result = btrfs_dev_info(mountpoint, devid);
         let (total, is_missing) = match dev_result {
             Ok(v) => v,
-            Err(e) if e.raw_os_error() == Some(libc::ENODEV) => continue,
+            Err(e) if e.raw_os_error() == Some(19) => continue,
             Err(_) => return (false, false),
         };
         probed += 1;

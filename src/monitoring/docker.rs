@@ -6,12 +6,15 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+#[cfg(unix)]
 use tokio::net::UnixStream;
 
 #[derive(Clone, Debug)]
 enum Endpoint {
     Unix(String),
     Tcp(String),
+    #[cfg(windows)]
+    NamedPipe(String),
 }
 
 #[derive(Clone, Debug)]
@@ -19,6 +22,45 @@ pub struct HttpResponse {
     pub status: u16,
     pub headers: HashMap<String, String>,
     pub body: Vec<u8>,
+}
+
+async fn transport_request(endpoint: &Endpoint, request: &str) -> std::io::Result<Vec<u8>> {
+    match endpoint {
+        Endpoint::Unix(path) => {
+            #[cfg(unix)]
+            {
+                let mut stream = UnixStream::connect(path).await?;
+                stream.write_all(request.as_bytes()).await?;
+                let mut buf = Vec::new();
+                stream.read_to_end(&mut buf).await?;
+                Ok(buf)
+            }
+            #[cfg(not(unix))]
+            {
+                let _ = path;
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::Unsupported,
+                    "unix docker socket is not supported on Windows",
+                ))
+            }
+        }
+        Endpoint::Tcp(addr) => {
+            let mut stream = tokio::net::TcpStream::connect(addr).await?;
+            stream.write_all(request.as_bytes()).await?;
+            let mut buf = Vec::new();
+            stream.read_to_end(&mut buf).await?;
+            Ok(buf)
+        }
+        #[cfg(windows)]
+        Endpoint::NamedPipe(path) => {
+            let mut stream =
+                tokio::net::windows::named_pipe::ClientOptions::new().open(path)?;
+            stream.write_all(request.as_bytes()).await?;
+            let mut buf = Vec::new();
+            stream.read_to_end(&mut buf).await?;
+            Ok(buf)
+        }
+    }
 }
 
 fn decode_chunked(mut data: &[u8]) -> Vec<u8> {
@@ -203,18 +245,43 @@ impl DockerManager {
             }
             Some(v) => v,
             None => {
+                #[cfg(windows)]
+                {
+                    "npipe:////./pipe/docker_engine".to_string()
+                }
+                #[cfg(not(windows))]
+                {
                 let uid = unsafe { libc::getuid() };
                 let podman = format!("/run/user/{uid}/podman/podman.sock");
-                if std::path::Path::new("/var/run/docker.sock").exists() {
+                let docker_desktop = std::env::var("HOME")
+                    .map(|home| format!("{home}/.docker/run/docker.sock"))
+                    .unwrap_or_default();
+                if cfg!(target_os = "macos")
+                    && !docker_desktop.is_empty()
+                    && std::path::Path::new(&docker_desktop).exists()
+                {
+                    format!("unix://{docker_desktop}")
+                } else if std::path::Path::new("/var/run/docker.sock").exists() {
                     format!("unix:///var/run/docker.sock")
                 } else if std::path::Path::new(&podman).exists() {
                     format!("unix://{podman}")
                 } else {
                     "unix:///var/run/docker.sock".to_string()
                 }
+                }
             }
         };
-        let endpoint = if let Some(rest) = host.strip_prefix("unix://") {
+        let endpoint = if let Some(rest) = host.strip_prefix("npipe://") {
+            #[cfg(windows)]
+            {
+                Some(Endpoint::NamedPipe(rest.to_string()))
+            }
+            #[cfg(not(windows))]
+            {
+                let _ = rest;
+                None
+            }
+        } else if let Some(rest) = host.strip_prefix("unix://") {
             Some(Endpoint::Unix(rest.to_string()))
         } else if let Some(rest) = host.strip_prefix("tcp://") {
             Some(Endpoint::Tcp(rest.to_string()))
@@ -358,22 +425,7 @@ async fn docker_request(
         "GET {path} HTTP/1.1\r\nHost: localhost\r\nUser-Agent: Docker-Client/\r\nAccept: application/json\r\nConnection: close\r\n\r\n"
     );
     let fut = async move {
-        let raw = match endpoint {
-            Endpoint::Unix(path) => {
-                let mut stream = UnixStream::connect(&path).await?;
-                stream.write_all(request.as_bytes()).await?;
-                let mut buf = Vec::new();
-                stream.read_to_end(&mut buf).await?;
-                buf
-            }
-            Endpoint::Tcp(addr) => {
-                let mut stream = tokio::net::TcpStream::connect(&addr).await?;
-                stream.write_all(request.as_bytes()).await?;
-                let mut buf = Vec::new();
-                stream.read_to_end(&mut buf).await?;
-                buf
-            }
-        };
+        let raw = transport_request(&endpoint, &request).await?;
         Ok::<Vec<u8>, std::io::Error>(raw)
     };
     let raw = tokio::time::timeout(timeout, fut)
@@ -1416,22 +1468,7 @@ async fn request_endpoint(
     );
     let endpoint = endpoint.clone();
     let fut = async move {
-        let raw = match endpoint {
-            Endpoint::Unix(path) => {
-                let mut stream = UnixStream::connect(&path).await?;
-                stream.write_all(request.as_bytes()).await?;
-                let mut buf = Vec::new();
-                stream.read_to_end(&mut buf).await?;
-                buf
-            }
-            Endpoint::Tcp(addr) => {
-                let mut stream = tokio::net::TcpStream::connect(&addr).await?;
-                stream.write_all(request.as_bytes()).await?;
-                let mut buf = Vec::new();
-                stream.read_to_end(&mut buf).await?;
-                buf
-            }
-        };
+        let raw = transport_request(&endpoint, &request).await?;
         Ok::<Vec<u8>, std::io::Error>(raw)
     };
     let raw = tokio::time::timeout(timeout, fut)

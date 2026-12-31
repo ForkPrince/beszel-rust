@@ -26,7 +26,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncWrite};
-use tokio::net::{TcpListener, UnixListener};
+use tokio::net::TcpListener;
+#[cfg(unix)]
+use tokio::net::UnixListener;
 use tokio::sync::{mpsc, watch};
 use tokio::task::{JoinHandle, JoinSet};
 use tokio_tungstenite::tungstenite::http::HeaderName;
@@ -268,10 +270,13 @@ pub async fn start_ssh_server_with_state(
 
     enum Listener {
         Tcp(TcpListener),
+        #[cfg(unix)]
         Unix(UnixListener, std::path::PathBuf),
     }
 
-    let (listener, bound_addr) = if options.network == "unix" {
+    let (listener, bound_addr) = if options.network == "unix" && cfg!(unix) {
+        #[cfg(unix)]
+        {
         let path = std::path::PathBuf::from(&options.addr);
         if let Err(err) = tokio::fs::remove_file(&path).await {
             if err.kind() != std::io::ErrorKind::NotFound {
@@ -280,6 +285,9 @@ pub async fn start_ssh_server_with_state(
         }
         let listener = UnixListener::bind(&path).map_err(|e| e.to_string())?;
         (Listener::Unix(listener, path.clone()), options.addr.clone())
+        }
+        #[cfg(not(unix))]
+        unreachable!()
     } else {
         // Go accepts ":45876" (all interfaces); Rust's resolver does not
         // accept an empty host, so normalize it to the dual-stack wildcard.
@@ -328,6 +336,7 @@ pub async fn start_ssh_server_with_state(
                                 let _ = stream.set_nodelay(true);
                                 (Box::new(stream) as BoxedStream, Some(peer))
                             }),
+                        #[cfg(unix)]
                         Listener::Unix(listener, _) => listener
                             .accept()
                             .await
@@ -354,6 +363,7 @@ pub async fn start_ssh_server_with_state(
             });
         }
         sessions.shutdown().await;
+        #[cfg(unix)]
         if let Listener::Unix(_, path) = &listener {
             let _ = tokio::fs::remove_file(path).await;
         }
@@ -723,9 +733,7 @@ fn build_tls_config() -> Result<Arc<rustls::ClientConfig>, String> {
         }
     }
 
-    let config = rustls::ClientConfig::builder_with_provider(Arc::new(
-        rustls::crypto::aws_lc_rs::default_provider(),
-    ))
+    let config = rustls::ClientConfig::builder_with_provider(std::sync::Arc::new(crate::tls_provider()))
     .with_safe_default_protocol_versions()
     .map_err(|e| e.to_string())?
     .with_root_certificates(roots)

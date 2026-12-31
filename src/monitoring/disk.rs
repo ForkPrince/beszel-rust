@@ -80,6 +80,23 @@ pub fn parse_diskstats(content: &str) -> BTreeMap<String, DiskCounter> {
 }
 
 pub fn read_diskstats() -> BTreeMap<String, DiskCounter> {
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
+    {
+        return crate::monitoring::platform::disks()
+            .into_iter()
+            .map(|d| {
+                (
+                    d.name,
+                    DiskCounter {
+                        read_bytes: d.read_total,
+                        write_bytes: d.write_total,
+                        ..Default::default()
+                    },
+                )
+            })
+            .collect();
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
     fs::read_to_string("/proc/diskstats")
         .map(|s| parse_diskstats(&s))
         .unwrap_or_default()
@@ -112,6 +129,26 @@ fn unescape_mount(s: &str) -> String {
 }
 
 fn parse_mounts() -> Vec<MountEntry> {
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
+    {
+        return crate::monitoring::platform::disks()
+            .into_iter()
+            .filter(|d| d.total > 0)
+            .map(|d| MountEntry {
+                device: d.name,
+                mountpoint: d.mountpoint.trim_end_matches(['/', '\\']).to_string(),
+                fstype: d.fstype,
+            })
+            .map(|mut e| {
+                if e.mountpoint.is_empty() {
+                    e.mountpoint = "/".to_string();
+                }
+                e
+            })
+            .collect();
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    {
     let content = fs::read_to_string("/proc/self/mounts")
         .or_else(|_| fs::read_to_string("/proc/mounts"))
         .unwrap_or_default();
@@ -128,6 +165,7 @@ fn parse_mounts() -> Vec<MountEntry> {
         });
     }
     entries
+    }
 }
 
 fn is_pseudo_fs(fstype: &str) -> bool {
@@ -169,6 +207,12 @@ fn parse_filesystem_entry(entry: &str) -> (String, String) {
 }
 
 pub fn root_mountpoint() -> String {
+    #[cfg(target_os = "windows")]
+    {
+        return std::env::var("SystemDrive").unwrap_or_else(|_| "C:".to_string());
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
     if let Ok(content) = fs::read_to_string("/etc/os-release") {
         if (content.contains("fedora") && content.contains("silverblue"))
             || content.contains("coreos")
@@ -185,6 +229,7 @@ pub fn root_mountpoint() -> String {
         return "/sysroot".to_string();
     }
     "/".to_string()
+    }
 }
 
 fn normalize_device(value: &str) -> String {
@@ -229,6 +274,22 @@ fn find_io_device(filesystem: &str, counters: &BTreeMap<String, DiskCounter>) ->
 }
 
 pub fn statvfs_usage(mountpoint: &str) -> Option<(u64, u64, f64, f64, f64)> {
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
+    {
+        let target = mountpoint.trim_end_matches(['/', '\\']);
+        let disk = crate::monitoring::platform::disks().into_iter().find(|d| {
+            d.mountpoint.trim_end_matches(['/', '\\']) == target || d.name == mountpoint
+        })?;
+        let used = disk.total.saturating_sub(disk.available);
+        let pct = if disk.total > 0 {
+            round_two(used as f64 / disk.total as f64 * 100.0)
+        } else {
+            0.0
+        };
+        return Some((disk.total, used, pct, 0.0, 0.0));
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    {
     let c = CString::new(mountpoint).ok()?;
     let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
     if unsafe { libc::statvfs(c.as_ptr(), &mut st) } != 0 {
@@ -254,6 +315,7 @@ pub fn statvfs_usage(mountpoint: &str) -> Option<(u64, u64, f64, f64, f64)> {
     let inodes_total = st.f_files as f64;
     let inodes_used = (st.f_files as u64).saturating_sub(st.f_ffree as u64) as f64;
     Some((total, used, pct, inodes_total, inodes_used))
+    }
 }
 
 fn io_time_delta(current: u64, previous: u64) -> u64 {

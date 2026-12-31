@@ -14,7 +14,7 @@ pub struct SmartManager {
 fn smartctl_path() -> Option<std::path::PathBuf> {
     let paths = std::env::var_os("PATH")?;
     std::env::split_paths(&paths)
-        .map(|dir| dir.join("smartctl"))
+        .map(|dir| dir.join(if cfg!(windows) { "smartctl.exe" } else { "smartctl" }))
         .find(|path| path.is_file())
 }
 

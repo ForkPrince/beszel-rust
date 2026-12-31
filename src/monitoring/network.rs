@@ -36,6 +36,21 @@ fn parse_proc_net_dev(content: &str) -> BTreeMap<String, NicCounters> {
     out
 }
 
+fn read_nic_counters() -> BTreeMap<String, NicCounters> {
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
+    {
+        return crate::monitoring::platform::networks()
+            .into_iter()
+            .map(|(name, (sent, recv, errors))| (name, NicCounters { sent, recv, errors }))
+            .collect();
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    {
+        let content = fs::read_to_string("/proc/net/dev").unwrap_or_default();
+        parse_proc_net_dev(&content)
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct NetworkResult {
     pub bandwidth: [u64; 2],
@@ -82,8 +97,7 @@ impl NetworkCollector {
 
     fn initialize(&mut self) {
         self.valid.clear();
-        let content = fs::read_to_string("/proc/net/dev").unwrap_or_default();
-        let all = parse_proc_net_dev(&content);
+        let all = read_nic_counters();
         for (name, counters) in all {
             if self.skip(&name, counters.recv, counters.sent) {
                 continue;
@@ -105,7 +119,10 @@ impl NetworkCollector {
                 return false;
             }
         }
-        name.starts_with("lo")
+        name == "lo"
+            || name == "lo0"
+            || name.to_ascii_lowercase().contains("loopback")
+            || name.starts_with("lo") && cfg!(target_os = "linux")
             || name.starts_with("docker")
             || name.starts_with("br-")
             || name.starts_with("veth")
@@ -124,8 +141,7 @@ impl NetworkCollector {
     pub fn collect(&mut self, cache_time_ms: u16) -> NetworkResult {
         self.ensure_initialized();
         let mut result = NetworkResult::default();
-        let content = fs::read_to_string("/proc/net/dev").unwrap_or_default();
-        let all = parse_proc_net_dev(&content);
+        let all = read_nic_counters();
         let now = Instant::now();
         let ms_elapsed = self
             .last_collect
@@ -211,6 +227,18 @@ impl NetworkCollector {
                 self.wifi_ifaces = discover_wifi_ifaces();
                 self.wifi_discovered_at = Some(Instant::now());
             }
+            #[cfg(any(target_os = "windows", target_os = "macos"))]
+            {
+                let wifi = crate::monitoring::platform::wifi();
+                let signals = wifi
+                    .iter()
+                    .filter_map(|(name, reading)| {
+                        reading.signal.map(|db| (name.clone(), db.round() as i8))
+                    })
+                    .collect();
+                (signals, wifi)
+            }
+            #[cfg(not(any(target_os = "windows", target_os = "macos")))]
             collect_wifi(&self.wifi_ifaces)
         };
         result.wifi_signals = wifi_signals;
@@ -304,6 +332,7 @@ fn collect_wifi(ifaces: &[String]) -> (BTreeMap<String, i8>, BTreeMap<String, Wi
                                 ssid,
                                 signal,
                                 ap: false,
+                                profile: String::new(),
                             },
                         );
                         continue;
@@ -334,6 +363,9 @@ fn collect_wifi(ifaces: &[String]) -> (BTreeMap<String, i8>, BTreeMap<String, Wi
 
 
 pub fn tcp_connections() -> [u32; 3] {
+    if cfg!(not(target_os = "linux")) {
+        return [0, 0, 0];
+    }
     let proc_dir = get_env("HOST_PROC")
         .filter(|v| !v.is_empty())
         .unwrap_or_else(|| "/proc".to_string());
