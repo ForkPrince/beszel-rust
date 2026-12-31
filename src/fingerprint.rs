@@ -44,30 +44,73 @@ pub fn hash_fingerprint(material: &str) -> String {
     out
 }
 
-/// Read a host identifier from common Linux sources. Mirrors the behavior of
-/// gopsutil's `host.HostID` closely enough for stable fingerprints.
+/// Host identifier exactly as gopsutil's host.HostID formats it, so a
+/// fresh data dir produces the same fingerprint as the Go agent instead
+/// of registering as a new system: product_uuid lowercased, else
+/// /etc/machine-id reformatted with dashes (8-4-4-4-12), else boot_id
+/// lowercased. HOST_SYS/HOST_ETC/HOST_PROC roots are honoured like
+/// gopsutil. Note there is deliberately no all-zero check: Go uses an
+/// all-zero UUID as-is (only the known-bad UUID falls back, in
+/// generate_fingerprint).
 fn host_id() -> Option<String> {
     #[cfg(any(target_os = "windows", target_os = "macos"))]
     {
         if let Some(id) = crate::monitoring::platform::host_id() {
-            if !id.chars().all(|c| c == '0' || c == '-') {
-                return Some(id);
+            if !id.is_empty() {
+                return Some(id.to_lowercase());
             }
         }
+        return None;
     }
-    for path in [
-        "/sys/class/dmi/id/product_uuid",
-        "/etc/machine-id",
-        "/var/lib/dbus/machine-id",
-    ] {
-        if let Ok(contents) = fs::read_to_string(path) {
-            let value = contents.trim().to_string();
-            if !value.is_empty() && !value.chars().all(|c| c == '0' || c == '-') {
-                return Some(value);
-            }
-        }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    {
+        let root = |var: &str, default: &str| {
+            std::env::var(var)
+                .ok()
+                .filter(|v| !v.is_empty())
+                .unwrap_or_else(|| default.to_string())
+        };
+        let read_first_line = |path: String| {
+            fs::read_to_string(path)
+                .ok()
+                .and_then(|c| c.lines().next().map(|l| l.trim().to_string()))
+        };
+        host_id_from_sources(
+            read_first_line(format!(
+                "{}/class/dmi/id/product_uuid",
+                root("HOST_SYS", "/sys")
+            )),
+            read_first_line(format!("{}/machine-id", root("HOST_ETC", "/etc"))),
+            read_first_line(format!(
+                "{}/sys/kernel/random/boot_id",
+                root("HOST_PROC", "/proc")
+            )),
+        )
     }
-    None
+}
+
+#[cfg(any(not(any(target_os = "windows", target_os = "macos")), test))]
+fn host_id_from_sources(
+    product_uuid: Option<String>,
+    machine_id: Option<String>,
+    boot_id: Option<String>,
+) -> Option<String> {
+    if let Some(uuid) = product_uuid.filter(|v| !v.is_empty()) {
+        return Some(uuid.to_lowercase());
+    }
+    if let Some(id) = machine_id.filter(|v| v.len() == 32) {
+        return Some(format!(
+            "{}-{}-{}-{}-{}",
+            &id[0..8],
+            &id[8..12],
+            &id[12..16],
+            &id[16..20],
+            &id[20..32]
+        ));
+    }
+    boot_id
+        .filter(|v| !v.is_empty())
+        .map(|v| v.to_lowercase())
 }
 
 pub fn read_fingerprint(data_dir: &str) -> Result<String, String> {
@@ -108,6 +151,33 @@ mod tests {
         assert_eq!(fp.len(), 48);
         assert!(fp.chars().all(|c| c.is_ascii_hexdigit()));
         assert_eq!(fp, hash_fingerprint("hello"));
+    }
+
+    #[test]
+    fn host_id_matches_gopsutil_formatting() {
+        assert_eq!(
+            host_id_from_sources(
+                Some("ABCDEF01-2345-6789-ABCD-EF0123456789".into()),
+                Some("0123456789abcdef0123456789abcdef".into()),
+                None
+            )
+            .as_deref(),
+            Some("abcdef01-2345-6789-abcd-ef0123456789")
+        );
+        assert_eq!(
+            host_id_from_sources(
+                None,
+                Some("0123456789abcdef0123456789abcdef".into()),
+                None
+            )
+            .as_deref(),
+            Some("01234567-89ab-cdef-0123-456789abcdef")
+        );
+        assert_eq!(
+            host_id_from_sources(None, Some("short".into()), Some("BOOT-ID".into())).as_deref(),
+            Some("boot-id")
+        );
+        assert_eq!(host_id_from_sources(None, None, None), None);
     }
 
     #[test]
