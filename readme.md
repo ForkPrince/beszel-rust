@@ -87,7 +87,7 @@ precedence over the unprefixed ones.
 
 ## Protocol compatibility
 
-- SSH server: identifies as `SSH-2.0-beszel_0.21.2`, accepts public-key auth
+- SSH server: identifies as `SSH-2.0-beszel_0.22.0`, accepts public-key auth
   for the configured keys, has no PTY, and drops idle sessions after 70
   seconds. Each session carries a CBOR `HubRequest` and answers with the legacy
   typed `AgentResponse` fields. Hubs older than 0.13 get the one-shot stats
@@ -98,7 +98,11 @@ precedence over the unprefixed ones.
   request has an ID.
 - Request actions match the Go agent: GetData, CheckFingerprint,
   GetContainerLogs/Info, GetSmartData, GetSystemdInfo/Logs, GetZfsData,
-  SyncNetworkMonitors, GetPackageUpdates.
+  SyncNetworkMonitors, GetPackageUpdates, GetProxmoxGuestDetails.
+- Proxmox VE guest monitoring is enabled with `PROXMOX_TOKEN` (plus optional
+  `PROXMOX_URL`, `PROXMOX_NODE`, `PROXMOX_INSECURE_TLS`), and stopped Docker
+  containers can be reported with `DOCKER_STOPPED_CONTAINERS=true`, matching
+  the Go agent 0.22.0.
 
 ## Known gaps
 

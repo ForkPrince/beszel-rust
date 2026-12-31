@@ -350,7 +350,7 @@ const ICMP_RAW: u8 = 1;
 const ICMP_DGRAM: u8 = 2;
 const ICMP_EXEC: u8 = 3;
 
-const NETWORK_MONITOR_USER_AGENT: &str = "Beszel-Agent/0.21.2 (+https://beszel.dev)";
+const NETWORK_MONITOR_USER_AGENT: &str = "Beszel-Agent/0.22.0 (+https://beszel.dev)";
 
 const IP_VERSION_AUTO: u8 = 0;
 const IP_VERSION_4: u8 = 4;

@@ -15,7 +15,7 @@ pub mod protocol;
 pub mod update;
 pub mod wire;
 
-pub const VERSION: &str = "0.21.2";
+pub const VERSION: &str = "0.22.0";
 pub const APP_NAME: &str = "beszel";
 pub const MIN_VERSION_CBOR: (u64, u64, u64) = (0, 12, 0);
 pub const MIN_VERSION_AGENT_RESPONSE: (u64, u64, u64) = (0, 13, 0);

@@ -374,7 +374,7 @@ fn ssh_server_config(host_key: PrivateKey) -> Result<Arc<russh::server::Config>,
         auth_rejection_time_initial: Some(Duration::ZERO),
         keys: vec![host_key],
         preferred: Preferred {
-            kex: Cow::Owned(vec![russh::kex::CURVE25519]),
+            kex: Cow::Owned(vec![russh::kex::MLKEM768X25519_SHA256, russh::kex::CURVE25519]),
             cipher: Cow::Owned(vec![russh::cipher::CHACHA20_POLY1305]),
             mac: Cow::Owned(vec![russh::mac::HMAC_SHA256_ETM]),
             ..Default::default()
