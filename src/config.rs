@@ -84,55 +84,55 @@ fn proxmox_config_from(get: impl Fn(&str) -> Option<String>) -> Option<ProxmoxCo
 /// Parse a Go-style duration string such as "30m", "1h", "2h30m", "500ms".
 /// Returns `None` on invalid input.
 pub fn parse_duration(input: &str) -> Option<Duration> {
-    let s = input.trim();
+    // Go time.ParseDuration semantics: no surrounding whitespace, no "d"
+    // unit, µs/μs accepted, overflow is an error rather than a panic.
+    let s = input;
     if s.is_empty() {
         return None;
     }
     if s == "0" {
         return Some(Duration::ZERO);
     }
-    let bytes = s.as_bytes();
-    let mut i = 0;
-    let mut total = 0.0f64;
-    let mut saw_unit = false;
+    let mut rest = s;
     let mut sign = 1.0f64;
-    if bytes.first() == Some(&b'-') {
+    if let Some(stripped) = rest.strip_prefix('-') {
         sign = -1.0;
-        i = 1;
-    } else if bytes.first() == Some(&b'+') {
-        i = 1;
+        rest = stripped;
+    } else if let Some(stripped) = rest.strip_prefix('+') {
+        rest = stripped;
     }
-    if i >= bytes.len() {
+    if rest.is_empty() {
         return None;
     }
-    while i < bytes.len() {
-        let start = i;
-        while i < bytes.len() && (bytes[i].is_ascii_digit() || bytes[i] == b'.') {
-            i += 1;
-        }
-        if start == i {
+    let mut total = 0.0f64;
+    let mut saw_unit = false;
+    while !rest.is_empty() {
+        let num_len = rest
+            .find(|c: char| !(c.is_ascii_digit() || c == '.'))
+            .unwrap_or(rest.len());
+        if num_len == 0 {
             return None;
         }
-        let num: f64 = s[start..i].parse().ok()?;
-        let unit_start = i;
-        while i < bytes.len() && bytes[i].is_ascii_alphabetic() {
-            i += 1;
-        }
-        if unit_start == i {
+        let num: f64 = rest[..num_len].parse().ok()?;
+        rest = &rest[num_len..];
+        let unit_len = rest
+            .find(|c: char| !(c.is_alphabetic()))
+            .unwrap_or(rest.len());
+        if unit_len == 0 {
             return None;
         }
-        let mult = match &s[unit_start..i] {
+        let mult = match &rest[..unit_len] {
             "ns" => 1e-9,
             "us" | "µs" | "μs" => 1e-6,
             "ms" => 1e-3,
             "s" => 1.0,
             "m" => 60.0,
             "h" => 3600.0,
-            "d" => 86400.0,
             _ => return None,
         };
         total += num * mult;
         saw_unit = true;
+        rest = &rest[unit_len..];
     }
     if !saw_unit || !total.is_finite() {
         return None;
@@ -141,7 +141,7 @@ pub fn parse_duration(input: &str) -> Option<Duration> {
     if secs < 0.0 {
         return None;
     }
-    Some(Duration::from_secs_f64(secs))
+    Duration::try_from_secs_f64(secs).ok()
 }
 
 pub fn round_two(value: f64) -> f64 {
@@ -350,6 +350,10 @@ mod tests {
         assert_eq!(parse_duration("500ms"), Some(Duration::from_millis(500)));
         assert_eq!(parse_duration("0"), Some(Duration::ZERO));
         assert_eq!(parse_duration("bogus"), None);
+        assert_eq!(parse_duration("1d"), None);
+        assert_eq!(parse_duration(" 1h"), None);
+        assert_eq!(parse_duration("1500µs"), Some(Duration::from_micros(1500)));
+        assert_eq!(parse_duration("999999999999999999999h"), None);
     }
 
     #[test]

@@ -382,7 +382,10 @@ pub struct SensorCollector {
     skip_gpu: bool,
     skip_fans: bool,
     fan_filter: NameFilter,
-    timeout: Option<std::time::Duration>,
+    timeout: std::time::Duration,
+    first_run: std::sync::atomic::AtomicBool,
+    temps_in_flight: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    fans_in_flight: std::sync::Arc<std::sync::atomic::AtomicBool>,
     // hwmon discovery (keys + paths) cached for 60s; values read fresh.
     discovery: std::sync::Mutex<
         Option<(
@@ -391,6 +394,29 @@ pub struct SensorCollector {
             std::sync::Arc<Vec<(String, String, PathBuf)>>,
         )>,
     >,
+}
+
+/// Run a sensor read with a timeout and an in-flight guard, like Go: a
+/// sysfs read blocked in the kernel cannot be cancelled, so the guard
+/// stays set until it returns and later polls skip instead of stacking
+/// another blocked thread on every poll.
+fn read_with_timeout<T: Send + 'static>(
+    in_flight: &std::sync::Arc<std::sync::atomic::AtomicBool>,
+    timeout: std::time::Duration,
+    read: impl FnOnce() -> T + Send + 'static,
+) -> Option<T> {
+    use std::sync::atomic::Ordering;
+    if in_flight.swap(true, Ordering::SeqCst) {
+        return None;
+    }
+    let guard = in_flight.clone();
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let result = read();
+        guard.store(false, Ordering::SeqCst);
+        let _ = tx.send(result);
+    });
+    rx.recv_timeout(timeout).ok()
 }
 
 impl SensorCollector {
@@ -412,18 +438,38 @@ impl SensorCollector {
             skip_gpu: get_env("SKIP_GPU").map(|v| v == "true").unwrap_or(false),
             skip_fans: fan_set && fan_env.is_empty(),
             fan_filter: NameFilter::parse(&fan_env),
-            timeout: get_env("SENSORS_TIMEOUT").map(|value| {
-                crate::config::parse_duration(&value).unwrap_or_else(|| {
-                    log::warn!("Invalid SENSORS_TIMEOUT value={value}");
-                    std::time::Duration::from_secs(2)
-                })
-            }),
+            // Go bounds sensor reads at 2s by default (SENSORS_TIMEOUT
+            // overrides); a blocking hwmon driver must not hang collection.
+            timeout: match get_env("SENSORS_TIMEOUT") {
+                Some(value) if !value.is_empty() => {
+                    crate::config::parse_duration(&value).unwrap_or_else(|| {
+                        log::warn!("Invalid SENSORS_TIMEOUT value={value}");
+                        std::time::Duration::from_secs(2)
+                    })
+                }
+                _ => std::time::Duration::from_secs(2),
+            },
+            first_run: std::sync::atomic::AtomicBool::new(true),
+            temps_in_flight: Default::default(),
+            fans_in_flight: Default::default(),
             discovery: std::sync::Mutex::new(None),
         }
     }
 
     pub fn primary_sensor(&self) -> &str {
         &self.primary_sensor
+    }
+
+    fn temp_timeout(&self) -> std::time::Duration {
+        // Longer timeout on the first run to allow for initialization.
+        if self
+            .first_run
+            .swap(false, std::sync::atomic::Ordering::SeqCst)
+        {
+            std::time::Duration::from_secs(10)
+        } else {
+            self.timeout
+        }
     }
 
     fn discovery(
@@ -454,7 +500,12 @@ impl SensorCollector {
         {
             let mut result = SensorResult::default();
             if !self.skip_collection {
-                for (name, value) in crate::monitoring::platform::temperatures() {
+                let timeout = self.temp_timeout();
+                let temperatures = read_with_timeout(&self.temps_in_flight, timeout, || {
+                    crate::monitoring::platform::temperatures()
+                })
+                .unwrap_or_default();
+                for (name, value) in temperatures {
                     if !self.sensors_filter.allows(&name) {
                         continue;
                     }
@@ -479,21 +530,14 @@ impl SensorCollector {
         let mut result = SensorResult::default();
         let (temp_list, fan_list) = self.discovery();
         if !self.skip_collection {
-            // SENSORS_TIMEOUT bounds the hwmon read (some drivers block);
-            // only pay for the watchdog thread when it is configured.
-            let readings = match self.timeout {
-                Some(timeout) => {
-                    let (tx, rx) = std::sync::mpsc::channel();
-                    std::thread::spawn(move || {
-                        let _ = tx.send(read_temperatures_from(&temp_list));
-                    });
-                    rx.recv_timeout(timeout).unwrap_or_else(|_| {
-                        log::warn!("Error updating temperatures: sensor read timed out");
-                        Vec::new()
-                    })
-                }
-                None => read_temperatures_from(&temp_list),
-            };
+            let timeout = self.temp_timeout();
+            let readings = read_with_timeout(&self.temps_in_flight, timeout, move || {
+                read_temperatures_from(&temp_list)
+            })
+            .unwrap_or_else(|| {
+                log::warn!("Error updating temperatures: sensor read timed out");
+                Vec::new()
+            });
             let mut claimed: HashSet<String> = HashSet::new();
             for (i, reading) in readings.into_iter().enumerate() {
                 let mut name = reading.key;
@@ -519,13 +563,20 @@ impl SensorCollector {
             }
         }
         if !self.skip_fans {
-            for (key, chip, rpm) in read_fans_from(&fan_list) {
-                if self.skip_gpu && is_gpu_chip(&chip) {
-                    continue;
-                }
-                if !self.fan_filter.allows(&key) {
-                    continue;
-                }
+            // Filter before reading: each fan*_input read can wake an
+            // idle GPU, like Go.
+            let wanted: Vec<(String, String, PathBuf)> = fan_list
+                .iter()
+                .filter(|(key, chip, _)| {
+                    !(self.skip_gpu && is_gpu_chip(chip)) && self.fan_filter.allows(key)
+                })
+                .cloned()
+                .collect();
+            let fans = read_with_timeout(&self.fans_in_flight, self.timeout, move || {
+                read_fans_from(&wanted)
+            })
+            .unwrap_or_default();
+            for (key, _chip, rpm) in fans {
                 result.fans.insert(key, rpm);
             }
         }
