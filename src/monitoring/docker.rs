@@ -90,6 +90,145 @@ fn decode_chunked(mut data: &[u8]) -> Vec<u8> {
     out
 }
 
+/// CONTAINER_NAME_LABEL template, matching Go: either a plain label key
+/// ("coolify.serviceName") or a template referencing labels with ${key}
+/// and literal text ("${coolify.projectName} - ${coolify.serviceName}"),
+/// with $$ for a literal dollar sign.
+#[derive(Clone, Debug)]
+struct ContainerNameTemplate {
+    parts: Vec<NameTemplatePart>,
+}
+
+#[derive(Clone, Debug)]
+enum NameTemplatePart {
+    Literal(String),
+    Key(String),
+}
+
+fn parse_container_name_template(value: &str) -> Result<ContainerNameTemplate, String> {
+    let value = value.trim();
+    if !value.contains('$') {
+        return Ok(ContainerNameTemplate {
+            parts: vec![NameTemplatePart::Key(value.to_string())],
+        });
+    }
+    let bytes = value.as_bytes();
+    let mut parts = Vec::new();
+    let mut literal = String::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] != b'$' {
+            // Push the whole char, not a single byte of a UTF-8 sequence.
+            let ch_len = value[i..].chars().next().unwrap().len_utf8();
+            literal.push_str(&value[i..i + ch_len]);
+            i += ch_len;
+            continue;
+        }
+        let rest = &value[i + 1..];
+        if let Some(after) = rest.strip_prefix('$') {
+            let _ = after;
+            literal.push('$');
+            i += 2;
+        } else if rest.starts_with('{') {
+            let Some(end) = rest.find('}') else {
+                return Err(format!("unterminated ${{ at position {i}"));
+            };
+            let key = rest[1..end].trim();
+            if key.is_empty() {
+                return Err(format!("empty label name in ${{}} at position {i}"));
+            }
+            if !literal.is_empty() {
+                parts.push(NameTemplatePart::Literal(std::mem::take(&mut literal)));
+            }
+            parts.push(NameTemplatePart::Key(key.to_string()));
+            i += end + 2;
+        } else {
+            return Err(format!(
+                "use ${{label}} to reference a label (or $$ for a literal $) at position {i}"
+            ));
+        }
+    }
+    if !literal.is_empty() {
+        parts.push(NameTemplatePart::Literal(literal));
+    }
+    Ok(ContainerNameTemplate { parts })
+}
+
+impl ContainerNameTemplate {
+    /// None when any referenced label is missing or empty, so the caller
+    /// keeps the Docker name instead of a partial one.
+    fn render(&self, labels: &HashMap<String, String>) -> Option<String> {
+        let mut name = String::new();
+        for part in &self.parts {
+            match part {
+                NameTemplatePart::Literal(text) => name.push_str(text),
+                NameTemplatePart::Key(key) => {
+                    let value = labels.get(key).map(|v| v.trim()).unwrap_or("");
+                    if value.is_empty() {
+                        return None;
+                    }
+                    name.push_str(value);
+                }
+            }
+        }
+        let name = name.trim().to_string();
+        if name.is_empty() {
+            None
+        } else {
+            Some(name)
+        }
+    }
+}
+
+/// Resolve display names for a container list: the rendered label name is
+/// used when complete and unique; containers rendering to the same name
+/// (replicas) keep their Docker name so their series are never merged.
+/// Excluded containers keep their Docker name and take no part in
+/// collision detection, like Go.
+fn resolve_container_names(
+    template: Option<&ContainerNameTemplate>,
+    containers: &[(String, Option<&HashMap<String, String>>, bool)],
+) -> Vec<String> {
+    let mut candidates: Vec<Option<String>> = Vec::with_capacity(containers.len());
+    let mut from_label: Vec<bool> = Vec::with_capacity(containers.len());
+    for (docker_name, labels, excluded) in containers {
+        if *excluded {
+            candidates.push(None);
+            from_label.push(false);
+            continue;
+        }
+        let rendered = template.and_then(|t| labels.and_then(|labels| t.render(labels)));
+        from_label.push(rendered.is_some());
+        candidates.push(Some(rendered.unwrap_or_else(|| docker_name.clone())));
+    }
+    loop {
+        let mut counts: HashMap<String, usize> = HashMap::new();
+        for candidate in candidates.iter().flatten() {
+            *counts.entry(candidate.clone()).or_insert(0) += 1;
+        }
+        let mut changed = false;
+        for (i, candidate) in candidates.iter_mut().enumerate() {
+            if from_label[i] {
+                if let Some(name) = candidate {
+                    if counts[name.as_str()] > 1 {
+                        *name = containers[i].0.clone();
+                        from_label[i] = false;
+                        changed = true;
+                    }
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    containers
+        .iter()
+        .zip(candidates)
+        .map(|((docker_name, _, _), candidate)| candidate.unwrap_or_else(|| docker_name.clone()))
+        .collect()
+}
+
 #[derive(Clone, Debug)]
 pub struct DockerManager {
     endpoint: Option<Endpoint>,
@@ -104,6 +243,7 @@ pub struct DockerManager {
     include_stopped: bool,
     last_block_io: HashMap<u16, HashMap<String, BlockIoSample>>,
     has_block_io: bool,
+    name_template: Option<ContainerNameTemplate>,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -241,6 +381,7 @@ impl DockerManager {
                     include_stopped: false,
                     last_block_io: HashMap::new(),
                     has_block_io: false,
+                    name_template: None,
                 };
             }
             Some(v) => v,
@@ -303,6 +444,21 @@ impl DockerManager {
                     .collect()
             })
             .unwrap_or_default();
+        let name_template = match get_env("CONTAINER_NAME_LABEL") {
+            Some(value) if !value.trim().is_empty() => {
+                match parse_container_name_template(&value) {
+                    Ok(template) => {
+                        log::info!("CONTAINER_NAME_LABEL template={value}");
+                        Some(template)
+                    }
+                    Err(err) => {
+                        log::error!("Ignoring invalid CONTAINER_NAME_LABEL value={value} err={err}");
+                        None
+                    }
+                }
+            }
+            _ => None,
+        };
         Self {
             endpoint,
             timeout,
@@ -326,6 +482,7 @@ impl DockerManager {
             },
             last_block_io: HashMap::new(),
             has_block_io: false,
+            name_template,
         }
     }
 
@@ -529,7 +686,7 @@ impl DockerManager {
                     let raw_name = ctr
                         .names
                         .first()
-                        .map(|n| n.trim_start_matches('/'))
+                        .map(|n| n.strip_prefix('/').unwrap_or(n))
                         .unwrap_or(&ctr.id[..12]);
                     !self.is_excluded(raw_name)
                 })
@@ -554,6 +711,20 @@ impl DockerManager {
                 .await;
             stats_by_index = fetched.into_iter().collect();
         }
+        let name_inputs: Vec<(String, Option<&HashMap<String, String>>, bool)> = containers
+            .iter()
+            .map(|ctr| {
+                let raw_name = ctr
+                    .names
+                    .first()
+                    .map(|n| n.strip_prefix('/').unwrap_or(n).to_string())
+                    .unwrap_or_else(|| ctr.id[..12.min(ctr.id.len())].to_string());
+                let excluded = self.is_excluded(&raw_name);
+                (raw_name, ctr.labels.as_ref(), excluded)
+            })
+            .collect();
+        let resolved_names =
+            resolve_container_names(self.name_template.as_ref(), &name_inputs);
         let mut out = Vec::new();
         let mut valid = std::collections::HashSet::new();
         let now = Instant::now();
@@ -565,7 +736,7 @@ impl DockerManager {
             let raw_name = ctr
                 .names
                 .first()
-                .map(|n| n.trim_start_matches('/').to_string())
+                .map(|n| n.strip_prefix('/').unwrap_or(n).to_string())
                 .unwrap_or_else(|| id.clone());
             if self.is_excluded(&raw_name) {
                 log::debug!("Excluding container name={raw_name}");
@@ -581,24 +752,7 @@ impl DockerManager {
                     samples.remove(&id);
                 }
             }
-            let name = if let Some(labels) = &ctr.labels {
-                let template = get_env("CONTAINER_NAME_LABEL").unwrap_or_default();
-                if !template.is_empty() {
-                    let mut rendered = template.clone();
-                    for (k, v) in labels {
-                        rendered = rendered.replace(&format!("{{{k}}}"), v);
-                    }
-                    if rendered != template {
-                        rendered
-                    } else {
-                        raw_name.clone()
-                    }
-                } else {
-                    raw_name.clone()
-                }
-            } else {
-                raw_name.clone()
-            };
+            let name = resolved_names[index].clone();
             let (status_text, health) = parse_docker_status(&ctr.status);
             if self.include_stopped && ctr.state != "running" {
                 let ports = self
@@ -1564,6 +1718,7 @@ mod docker_v022_tests {
             include_stopped: false,
             last_block_io: HashMap::new(),
             has_block_io: false,
+            name_template: None,
         }
     }
 
@@ -1872,5 +2027,52 @@ mod docker_v022_tests {
         let info = dm.get_info("bbbbbbbbbbbb").await.unwrap();
         assert!(info.contains("visible-one"));
         assert!(!info.contains("Env"));
+    }
+
+    #[test]
+    fn container_name_label_plain_key_and_template() {
+        let labels: HashMap<String, String> = [
+            ("coolify.projectName".to_string(), "myproj".to_string()),
+            ("coolify.serviceName".to_string(), "web".to_string()),
+        ]
+        .into_iter()
+        .collect();
+        let plain = parse_container_name_template("coolify.serviceName").unwrap();
+        assert_eq!(plain.render(&labels).as_deref(), Some("web"));
+        let tmpl =
+            parse_container_name_template("${coolify.projectName} - ${coolify.serviceName}")
+                .unwrap();
+        assert_eq!(tmpl.render(&labels).as_deref(), Some("myproj - web"));
+        let escaped = parse_container_name_template("cost $$5 ${coolify.serviceName}").unwrap();
+        assert_eq!(escaped.render(&labels).as_deref(), Some("cost $5 web"));
+        // Missing label: no partial name.
+        let missing = parse_container_name_template("${coolify.serviceName}-${nope}").unwrap();
+        assert_eq!(missing.render(&labels), None);
+        // Invalid templates are rejected, like Go.
+        assert!(parse_container_name_template("${unterminated").is_err());
+        assert!(parse_container_name_template("${}").is_err());
+        assert!(parse_container_name_template("$plain").is_err());
+    }
+
+    #[test]
+    fn container_name_label_collisions_revert_to_docker_names() {
+        let tmpl = parse_container_name_template("coolify.serviceName").unwrap();
+        let labels_a: HashMap<String, String> =
+            [("coolify.serviceName".to_string(), "web".to_string())]
+                .into_iter()
+                .collect();
+        let labels_b = labels_a.clone();
+        let labels_c: HashMap<String, String> =
+            [("coolify.serviceName".to_string(), "api".to_string())]
+                .into_iter()
+                .collect();
+        let inputs = vec![
+            ("web-1".to_string(), Some(&labels_a), false),
+            ("web-2".to_string(), Some(&labels_b), false),
+            ("api-1".to_string(), Some(&labels_c), false),
+            ("hidden".to_string(), Some(&labels_c), true),
+        ];
+        let names = resolve_container_names(Some(&tmpl), &inputs);
+        assert_eq!(names, vec!["web-1", "web-2", "api", "hidden"]);
     }
 }
