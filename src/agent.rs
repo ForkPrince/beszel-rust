@@ -456,6 +456,14 @@ impl Agent {
         data.stats.wifi = network_result.wifi_signals.clone();
         if cache_time_ms == CACHE_TIME_DEFAULT {
             inner.info.wifi = network_result.wifi.clone();
+            for (iface, ap) in system::collect_wifi_aps() {
+                if let Some(signal) = ap.signal {
+                    data.stats
+                        .wifi
+                        .insert(iface.clone(), signal.round().max(-128.0) as i8);
+                }
+                inner.info.wifi.insert(iface, ap);
+            }
         }
         data.info.wifi = inner.info.wifi.clone();
 
@@ -569,7 +577,9 @@ impl Agent {
 
     pub fn stop(&self) {
         self.monitor_manager.stop();
-        let _ = crate::health::cleanup();
+        if let Err(err) = crate::health::cleanup() {
+            log::warn!("Failed to remove health file err={err}");
+        }
     }
 }
 

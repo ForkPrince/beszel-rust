@@ -122,6 +122,13 @@ pub fn user_agent() -> String {
     BASE.replace("%s", platform)
 }
 
+fn unix_now_secs() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
 fn unix_nanos() -> u128 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -141,7 +148,11 @@ pub fn websocket_url(hub_url: &str) -> Result<url::Url, String> {
     if url.host_str().map(str::is_empty).unwrap_or(true) {
         return Err(invalid_hub_url(hub_url));
     }
-    let scheme = if url.scheme() == "https" { "wss" } else { "ws" };
+    let scheme = if url.scheme() == "https" || url.scheme() == "wss" {
+        "wss"
+    } else {
+        "ws"
+    };
     url.set_scheme(scheme)
         .map_err(|_| invalid_hub_url(hub_url))?;
 
@@ -743,6 +754,38 @@ pub enum ConnectionEvent {
     WebSocketDisconnected,
 }
 
+const AGENT_CONNECT_ROUTE: &str = "api/beszel/agent-connect";
+
+fn explain_redirect(err: String, base: &url::Url, status: u16, location: Option<&str>) -> String {
+    if !(300..=399).contains(&status) {
+        return err;
+    }
+    let Some(location) = location.filter(|l| !l.is_empty()) else {
+        return err;
+    };
+    let Ok(resolved) = base.join(location) else {
+        return err;
+    };
+    let mut target = resolved.clone();
+    let _ = target.set_username("");
+    let _ = target.set_password(None);
+    target.set_query(None);
+    target.set_fragment(None);
+    let target_string = target.to_string();
+    if let Some(hub_url) = target_string.strip_suffix(&format!("/{AGENT_CONNECT_ROUTE}")) {
+        if base.scheme() == "ws" && (target.scheme() == "https" || target.scheme() == "wss") {
+            return format!("{err}: hub redirected to {target_string}; set HUB_URL to {hub_url}");
+        }
+    }
+    format!(
+        "{err}: hub redirected to {target_string}; check HUB_URL and that your proxy allows /{AGENT_CONNECT_ROUTE}"
+    )
+}
+
+fn ws_stale(last_inbound_unix_secs: i64, now_unix_secs: i64) -> bool {
+    now_unix_secs.saturating_sub(last_inbound_unix_secs) > WS_DEADLINE.as_secs() as i64
+}
+
 /// Run a WebSocket session until it closes or the shutdown signal fires.
 ///
 /// A `WebSocketConnected` event is emitted once the hub has proven it holds
@@ -796,7 +839,18 @@ pub async fn run_websocket(
     .await
     .map_err(|_| "connection timed out".to_string())?
     .map_err(|e| {
-        let message = e.to_string();
+        let message = match &e {
+            tokio_tungstenite::tungstenite::Error::Http(response) => explain_redirect(
+                e.to_string(),
+                &config.url,
+                response.status().as_u16(),
+                response
+                    .headers()
+                    .get("location")
+                    .and_then(|v| v.to_str().ok()),
+            ),
+            _ => e.to_string(),
+        };
         // EXIT_ON_DNS_ERROR: exit on DNS resolution failure so a
         // supervisor can restart us with fresh DNS (upstream #1924).
         if crate::config::get_env("EXIT_ON_DNS_ERROR")
@@ -825,8 +879,12 @@ pub async fn run_websocket(
     }
 
     let mut verified = false;
+    let mut last_inbound = unix_now_secs();
     let deadline = tokio::time::sleep(WS_DEADLINE);
     tokio::pin!(deadline);
+    let mut liveness = tokio::time::interval(WS_TICKER_INTERVAL);
+    liveness.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    liveness.tick().await;
     loop {
         let message = tokio::select! {
             changed = shutdown.changed() => {
@@ -840,11 +898,22 @@ pub async fn run_websocket(
                 log::warn!("WebSocket connection timed out");
                 break;
             }
+            _ = liveness.tick() => {
+                if ws_stale(last_inbound, unix_now_secs()) {
+                    log::warn!(
+                        "No data from hub, closing WebSocket host={}",
+                        config.url.host_str().unwrap_or_default()
+                    );
+                    break;
+                }
+                continue;
+            }
             result = ws.next() => match result {
                 Some(message) => message,
                 None => break,
             }
         };
+        last_inbound = unix_now_secs();
         deadline
             .as_mut()
             .reset(tokio::time::Instant::now() + WS_DEADLINE);
@@ -923,7 +992,13 @@ where
                 .await
             {
                 Ok(payload) => send_ws_payload(ws, payload, request.id).await,
-                Err(err) => Err(err),
+                Err(err) => {
+                    if let Some(id) = request.id {
+                        let bytes = AgentResponse::from_error(err.clone(), Some(id)).encode()?;
+                        let _ = ws.send(Message::Binary(bytes.into())).await;
+                    }
+                    Err(err)
+                }
             }
         }
     }
@@ -1239,6 +1314,48 @@ mod tests {
         assert_eq!(url.scheme(), "wss");
         assert_eq!(url.path(), "/api/beszel/agent-connect");
         assert!(websocket_url("not a url").is_err());
+    }
+
+    #[test]
+    fn websocket_url_keeps_wss_scheme() {
+        let url = websocket_url("wss://hub.example.com").unwrap();
+        assert_eq!(url.scheme(), "wss");
+        assert_eq!(url.path(), "/api/beszel/agent-connect");
+        let url = websocket_url("ws://hub.example.com").unwrap();
+        assert_eq!(url.scheme(), "ws");
+    }
+
+    #[test]
+    fn redirect_explanation() {
+        let base = websocket_url("http://hub.example.com").unwrap();
+        let msg = explain_redirect(
+            "HTTP error: 301".into(),
+            &base,
+            301,
+            Some("https://hub.example.com/api/beszel/agent-connect?token=secret"),
+        );
+        assert_eq!(
+            msg,
+            "HTTP error: 301: hub redirected to https://hub.example.com/api/beszel/agent-connect; set HUB_URL to https://hub.example.com"
+        );
+        let msg = explain_redirect(
+            "HTTP error: 302".into(),
+            &base,
+            302,
+            Some("https://hub.example.com/login"),
+        );
+        assert!(msg.contains("check HUB_URL"));
+        assert!(!msg.contains("set HUB_URL to"));
+        assert_eq!(
+            explain_redirect("other".into(), &base, 401, Some("https://x.example.com")),
+            "other"
+        );
+    }
+
+    #[test]
+    fn ws_stale_detection() {
+        assert!(!ws_stale(1_000, 1_120));
+        assert!(ws_stale(1_000, 1_121));
     }
 
     #[test]

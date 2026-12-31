@@ -1,5 +1,5 @@
 use crate::config::{get_env, parse_duration};
-use crate::wire::{Details, Info, Stats};
+use crate::wire::{Details, Info, Stats, WiFi};
 use std::collections::BTreeMap;
 use std::fs;
 use std::time::Duration;
@@ -297,4 +297,175 @@ pub fn update_info_from_stats(
 
 pub fn uptime_duration() -> Duration {
     Duration::from_secs(uptime())
+}
+
+fn has_iwinfo() -> bool {
+    static HAS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *HAS.get_or_init(|| {
+        std::env::var_os("PATH")
+            .map(|paths| {
+                std::env::split_paths(&paths).any(|dir| {
+                    let path = dir.join("iwinfo");
+                    path.is_file()
+                })
+            })
+            .unwrap_or(false)
+    })
+}
+
+fn run_iwinfo(args: &[&str]) -> Option<String> {
+    let mut child = std::process::Command::new("iwinfo")
+        .args(args)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .ok()?;
+    let mut stdout = child.stdout.take()?;
+    let reader = std::thread::spawn(move || {
+        use std::io::Read;
+        let mut buf = Vec::new();
+        let _ = stdout.read_to_end(&mut buf);
+        buf
+    });
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    }
+    let buf = reader.join().ok()?;
+    if buf.is_empty() {
+        return None;
+    }
+    Some(String::from_utf8_lossy(&buf).to_string())
+}
+
+fn split_iwinfo_blocks(out: &str) -> Vec<(String, String)> {
+    let mut starts: Vec<(usize, String)> = Vec::new();
+    let mut offset = 0usize;
+    for line in out.lines() {
+        let mut fields = line.split_whitespace();
+        if let (Some(name), Some(second)) = (fields.next(), fields.next()) {
+            if second.starts_with("ESSID:") && !line.starts_with(char::is_whitespace) {
+                starts.push((offset, name.to_string()));
+            }
+        }
+        offset += line.len() + 1;
+    }
+    let mut blocks = Vec::new();
+    for (i, (start, name)) in starts.iter().enumerate() {
+        let end = starts.get(i + 1).map(|(s, _)| *s).unwrap_or(out.len());
+        blocks.push((name.clone(), out[*start..end].to_string()));
+    }
+    blocks
+}
+
+fn parse_iwinfo_info(block: &str) -> Option<String> {
+    let mut is_ap = false;
+    let mut ssid = String::new();
+    for line in block.lines() {
+        if let Some(rest) = line.split("Mode:").nth(1) {
+            if rest.trim_start().starts_with("Master") {
+                is_ap = true;
+            }
+        }
+        if let Some(rest) = line.split("ESSID:").nth(1) {
+            let rest = rest.trim();
+            if let Some(quoted) = rest.strip_prefix('"') {
+                if let Some(end) = quoted.find('"') {
+                    ssid = quoted[..end].to_string();
+                }
+            }
+        }
+    }
+    if is_ap {
+        Some(ssid)
+    } else {
+        None
+    }
+}
+
+fn parse_assoc_rssi(out: &str) -> Option<f64> {
+    let mut sum = 0i64;
+    let mut count = 0i64;
+    for line in out.lines() {
+        let mut fields = line.split_whitespace();
+        let Some(mac) = fields.next() else { continue };
+        let mac_parts: Vec<&str> = mac.split([':', '-']).collect();
+        if mac_parts.len() != 6
+            || !mac_parts
+                .iter()
+                .all(|part| part.len() == 2 && part.bytes().all(|b| b.is_ascii_hexdigit()))
+        {
+            continue;
+        }
+        let Some(rssi) = fields.next().and_then(|v| v.parse::<i64>().ok()) else {
+            continue;
+        };
+        if fields.next() != Some("dBm") || rssi >= 0 || rssi < -150 {
+            continue;
+        }
+        sum += rssi;
+        count += 1;
+    }
+    if count == 0 {
+        return None;
+    }
+    Some((sum as f64 / count as f64).round())
+}
+
+pub fn collect_wifi_aps() -> BTreeMap<String, WiFi> {
+    let mut results = BTreeMap::new();
+    if get_env("SKIP_WIFI").map(|v| v == "true").unwrap_or(false) || !has_iwinfo() {
+        return results;
+    }
+    let Some(out) = run_iwinfo(&[]) else {
+        return results;
+    };
+    for (name, block) in split_iwinfo_blocks(&out) {
+        let Some(ssid) = parse_iwinfo_info(&block) else {
+            continue;
+        };
+        let signal = run_iwinfo(&[&name, "assoclist"]).and_then(|assoc| parse_assoc_rssi(&assoc));
+        results.insert(
+            name,
+            WiFi {
+                ssid,
+                signal,
+                ap: true,
+            },
+        );
+    }
+    results
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn iwinfo_ap_parsing() {
+        let out = "wlan0     ESSID: \"HomeNet\"\n          Mode: Master  Channel: 6\nwlan1     ESSID: \"Other\"\n          Mode: Client  Channel: 6\n";
+        let blocks = split_iwinfo_blocks(out);
+        assert_eq!(blocks.len(), 2);
+        assert_eq!(parse_iwinfo_info(&blocks[0].1).unwrap(), "HomeNet");
+        assert!(parse_iwinfo_info(&blocks[1].1).is_none());
+    }
+
+    #[test]
+    fn assoc_rssi_average() {
+        let out = "AA:BB:CC:DD:EE:FF  -50  dBm  -95 dBm (SNR 45)  120 ms ago\n11:22:33:44:55:66  -61  dBm  -95 dBm (SNR 34)  80 ms ago\nnot-a-mac  -40  dBm\n";
+        assert_eq!(parse_assoc_rssi(out), Some(-56.0));
+        assert_eq!(parse_assoc_rssi("No station connected\n"), None);
+        assert_eq!(parse_assoc_rssi("AA:BB:CC:DD:EE:FF  0  dBm\n"), None);
+    }
 }

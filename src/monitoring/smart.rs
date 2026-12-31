@@ -8,6 +8,14 @@ use std::time::Duration;
 #[derive(Clone, Debug, Default)]
 pub struct SmartManager {
     data: BTreeMap<String, SmartData>,
+    warned_missing_smartctl: bool,
+}
+
+fn smartctl_path() -> Option<std::path::PathBuf> {
+    let paths = std::env::var_os("PATH")?;
+    std::env::split_paths(&paths)
+        .map(|dir| dir.join("smartctl"))
+        .find(|path| path.is_file())
 }
 
 fn json_u64(v: &Value) -> u64 {
@@ -166,14 +174,25 @@ fn parse_smartctl(output: &str, dtype: &str) -> Option<SmartData> {
                 when_failed: String::new(),
             });
         };
-        add("CriticalWarning", log.get("critical_warning").map(json_u64).unwrap_or(0));
+        add(
+            "CriticalWarning",
+            log.get("critical_warning").map(json_u64).unwrap_or(0),
+        );
         add("Temperature", data.temperature as u64);
-        add("AvailableSpare", log.get("available_spare").map(json_u64).unwrap_or(0));
+        add(
+            "AvailableSpare",
+            log.get("available_spare").map(json_u64).unwrap_or(0),
+        );
         add(
             "AvailableSpareThreshold",
-            log.get("available_spare_threshold").map(json_u64).unwrap_or(0),
+            log.get("available_spare_threshold")
+                .map(json_u64)
+                .unwrap_or(0),
         );
-        add("PercentageUsed", log.get("percentage_used").map(json_u64).unwrap_or(0));
+        add(
+            "PercentageUsed",
+            log.get("percentage_used").map(json_u64).unwrap_or(0),
+        );
         for (json_key, name) in [
             ("data_units_read", "DataUnitsRead"),
             ("data_units_written", "DataUnitsWritten"),
@@ -222,11 +241,15 @@ fn parse_smartctl(output: &str, dtype: &str) -> Option<SmartData> {
         );
         add(
             "PowerOnMinutes",
-            pot.and_then(|v| v.get("minutes")).map(json_u64).unwrap_or(0),
+            pot.and_then(|v| v.get("minutes"))
+                .map(json_u64)
+                .unwrap_or(0),
         );
         add(
             "GrownDefectList",
-            root.get("scsi_grown_defect_list").map(json_u64).unwrap_or(0),
+            root.get("scsi_grown_defect_list")
+                .map(json_u64)
+                .unwrap_or(0),
         );
         let cycles = root.get("scsi_start_stop_cycle_counter");
         add(
@@ -262,7 +285,10 @@ fn parse_smartctl(output: &str, dtype: &str) -> Option<SmartData> {
                 if let Some(counter) = log.get(key) {
                     add(
                         &format!("{prefix}TotalErrorsCorrected"),
-                        counter.get("total_errors_corrected").map(json_u64).unwrap_or(0),
+                        counter
+                            .get("total_errors_corrected")
+                            .map(json_u64)
+                            .unwrap_or(0),
                     );
                     add(
                         &format!("{prefix}TotalUncorrectedErrors"),
@@ -378,6 +404,12 @@ fn parse_device_spec(spec: &str) -> (String, String) {
 
 impl SmartManager {
     pub async fn refresh(&mut self) -> (bool, Result<(), String>) {
+        if !self.warned_missing_smartctl && smartctl_path().is_none() {
+            self.warned_missing_smartctl = true;
+            log::info!(
+                "smartctl not found. Install smartmontools or use the henrygd/beszel-agent:alpine image for SMART collecting=none err=exec: \"smartctl\": executable file not found in $PATH"
+            );
+        }
         let mut configured = Vec::new();
         if let Some(raw) = get_env("SMART_DEVICES") {
             if raw.trim().is_empty() {
@@ -488,10 +520,7 @@ impl SmartManager {
         if had {
             (complete, Ok(()))
         } else {
-            (
-                false,
-                Err("no valid SMART data found".to_string()),
-            )
+            (false, Err("no valid SMART data found".to_string()))
         }
     }
 

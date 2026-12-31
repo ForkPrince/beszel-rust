@@ -100,7 +100,11 @@ impl PackageUpdatesManager {
         let state = self.state.lock().await;
         PackageUpdates {
             manager: self.name.clone(),
-            checked_at: if state.checked_at.is_some() { state.checked_unix } else { 0 },
+            checked_at: if state.checked_at.is_some() {
+                state.checked_unix
+            } else {
+                0
+            },
             security_known: state.result.security_known,
             packages: state.result.packages.clone(),
         }
@@ -213,14 +217,27 @@ async fn run_pkg_command(
 }
 
 fn count_security(packages: &[PackageUpdate]) -> u16 {
-    packages.iter().filter(|p| p.security).count() as u16
+    packages.iter().filter(|p| p.security && !p.phased).count() as u16
+}
+
+fn count_installable(packages: &[PackageUpdate]) -> u16 {
+    packages.iter().filter(|p| !p.phased).count() as u16
+}
+
+fn apt_counts(packages: &[PackageUpdate]) -> Vec<u16> {
+    let mut counts = vec![count_installable(packages), count_security(packages)];
+    let phased = packages.len() as u16 - counts[0];
+    if phased > 0 {
+        counts.push(phased);
+    }
+    counts
 }
 
 async fn check_apt() -> Result<PackageUpdatesResult, String> {
-    let out = run_pkg_command(&[], &[], "apt-get", &["-s", "dist-upgrade"]).await?;
+    let out = run_pkg_command(&[], &[], "apt-get", &["-s", "-V", "dist-upgrade"]).await?;
     let packages = parse_apt_simulate(&out);
     Ok(PackageUpdatesResult {
-        counts: vec![packages.len() as u16, count_security(&packages)],
+        counts: apt_counts(&packages),
         packages,
         security_known: true,
     })
@@ -231,14 +248,39 @@ async fn check_dnf(data_dir: &str) -> Result<PackageUpdatesResult, String> {
     let mut user_cache = PathBuf::new();
     if !data_dir.is_empty() {
         let cache_home = Path::new(data_dir).join("cache");
-        env.push(("XDG_STATE_HOME", Path::new(data_dir).join("state").display().to_string()));
+        env.push((
+            "XDG_STATE_HOME",
+            Path::new(data_dir).join("state").display().to_string(),
+        ));
         env.push(("XDG_CACHE_HOME", cache_home.display().to_string()));
         user_cache = cache_home.join("libdnf5");
     }
     if !user_cache.as_os_str().is_empty() {
         let _ = std::fs::remove_dir_all(&user_cache);
     }
-    let out = run_pkg_command(&env, &[100], "dnf", &["-q", "-C", "check-update"]).await?;
+    let mut dnf_args: Vec<&str> = vec!["-q", "-C"];
+    let mut check_args = dnf_args.clone();
+    check_args.push("check-update");
+    let out = match run_pkg_command(&env, &[100], "dnf", &check_args).await {
+        Ok(out) => out,
+        Err(err) => {
+            dnf_args.push("--setopt=skip_if_unavailable=True");
+            let mut retry_args = dnf_args.clone();
+            retry_args.push("check-update");
+            match run_pkg_command(&env, &[100], "dnf", &retry_args).await {
+                Ok(out)
+                    if !parse_dnf_check_update(&out).is_empty()
+                        || dnf_has_available_packages(&env, &dnf_args).await =>
+                {
+                    log::warn!(
+                        "dnf skipped repos it could not load; their updates are not counted err={err}"
+                    );
+                    out
+                }
+                _ => return Err(err),
+            }
+        }
+    };
     let mut packages = parse_dnf_check_update(&out);
     if !packages.is_empty() {
         let mut args: Vec<String> = vec!["-q".into(), "--qf".into(), RPM_QUERY_FORMAT.into()];
@@ -256,9 +298,9 @@ async fn check_dnf(data_dir: &str) -> Result<PackageUpdatesResult, String> {
         }
     }
     let mut security_known = false;
-    if let Ok(sec_out) =
-        run_pkg_command(&env, &[100], "dnf", &["-q", "-C", "check-update", "--security"]).await
-    {
+    let mut security_args = dnf_args.clone();
+    security_args.extend(["check-update", "--security"]);
+    if let Ok(sec_out) = run_pkg_command(&env, &[100], "dnf", &security_args).await {
         let security: std::collections::HashSet<String> = parse_dnf_check_update(&sec_out)
             .into_iter()
             .map(|p| p.name)
@@ -280,6 +322,15 @@ async fn check_dnf(data_dir: &str) -> Result<PackageUpdatesResult, String> {
         packages,
         security_known,
     })
+}
+
+async fn dnf_has_available_packages(env: &[(&str, String)], dnf_args: &[&str]) -> bool {
+    let mut args = dnf_args.to_vec();
+    args.extend(["repoquery", "--available"]);
+    run_pkg_command(env, &[], "dnf", &args)
+        .await
+        .map(|out| !out.trim().is_empty())
+        .unwrap_or(false)
 }
 
 async fn check_zypper(data_dir: &str) -> Result<PackageUpdatesResult, String> {
@@ -356,7 +407,10 @@ async fn check_xbps(
 ) -> Result<PackageUpdatesResult, String> {
     let should_sync = {
         let guard = state.lock().await;
-        guard.0.map(|t| t.elapsed() >= XBPS_SYNC_INTERVAL).unwrap_or(true)
+        guard
+            .0
+            .map(|t| t.elapsed() >= XBPS_SYNC_INTERVAL)
+            .unwrap_or(true)
     };
     let installed_out = run_pkg_command(&[], &[], "xbps-query", &["-l"]).await?;
     let installed = parse_xbps_installed(&installed_out);
@@ -387,7 +441,21 @@ async fn check_xbps(
 
 pub fn parse_apt_simulate(out: &str) -> Vec<PackageUpdate> {
     let mut packages = Vec::new();
+    let mut deferred: Vec<PackageUpdate> = Vec::new();
+    let mut in_deferred = false;
     for line in out.lines() {
+        if in_deferred {
+            if !line.starts_with(' ') {
+                in_deferred = false;
+            } else {
+                deferred.extend(parse_apt_deferred_line(line));
+                continue;
+            }
+        }
+        if line.starts_with("The following upgrades have been deferred due to phasing:") {
+            in_deferred = true;
+            continue;
+        }
         let fields: Vec<&str> = line.split_whitespace().collect();
         if fields.len() < 4
             || fields[0] != "Inst"
@@ -405,9 +473,43 @@ pub fn parse_apt_simulate(out: &str) -> Vec<PackageUpdate> {
             current: fields[2].trim_matches(|c| c == '[' || c == ']').to_string(),
             available: fields[3].trim_start_matches('(').to_string(),
             security,
+            phased: false,
         });
     }
+    for d in deferred {
+        if let Some(pkg) = packages.iter_mut().find(|pkg| pkg.name == d.name) {
+            pkg.phased = true;
+        } else {
+            packages.push(d);
+        }
+    }
     packages
+}
+
+fn parse_apt_deferred_line(line: &str) -> Vec<PackageUpdate> {
+    let trimmed = line.trim();
+    if let Some((name, versions)) = trimmed.split_once(" (") {
+        let versions = versions.strip_suffix(')').unwrap_or(versions);
+        if let Some((current, available)) = versions.split_once(" => ") {
+            return vec![PackageUpdate {
+                name: name.to_string(),
+                current: current.to_string(),
+                available: available.to_string(),
+                security: false,
+                phased: true,
+            }];
+        }
+    }
+    trimmed
+        .split_whitespace()
+        .map(|name| PackageUpdate {
+            name: name.to_string(),
+            current: String::new(),
+            available: String::new(),
+            security: false,
+            phased: true,
+        })
+        .collect()
 }
 
 pub fn parse_dnf_check_update(out: &str) -> Vec<PackageUpdate> {
@@ -428,6 +530,7 @@ pub fn parse_dnf_check_update(out: &str) -> Vec<PackageUpdate> {
                 current: String::new(),
                 available: fields[1].clone(),
                 security: false,
+                phased: false,
             });
         } else if fields.len() == 1 && fields[0].contains('.') && !line.starts_with(' ') {
             wrapped_name = fields[0].clone();
@@ -512,6 +615,7 @@ pub fn parse_zypper_list_updates(out: &str) -> Vec<PackageUpdate> {
                 current,
                 available,
                 security: false,
+                phased: false,
             });
         } else {
             return packages;
@@ -530,6 +634,7 @@ pub fn parse_pacman_check_updates(out: &str) -> Vec<PackageUpdate> {
                 current: fields[1].to_string(),
                 available: fields[3].to_string(),
                 security: false,
+                phased: false,
             });
         }
     }
@@ -553,17 +658,22 @@ pub fn parse_apk_upgradable(out: &str) -> Vec<PackageUpdate> {
             current: current.to_string(),
             available: available.to_string(),
             security: false,
+            phased: false,
         });
     }
     packages
 }
 
 pub fn split_apk_name_version(s: &str) -> (&str, &str) {
-    let Some(rel) = s.rfind('-') else { return (s, "") };
+    let Some(rel) = s.rfind('-') else {
+        return (s, "");
+    };
     if rel == 0 || !s[rel + 1..].starts_with('r') {
         return (s, "");
     }
-    let Some(ver) = s[..rel].rfind('-') else { return (s, "") };
+    let Some(ver) = s[..rel].rfind('-') else {
+        return (s, "");
+    };
     if ver == 0 {
         return (s, "");
     }
@@ -583,6 +693,7 @@ pub fn parse_xbps_simulate(out: &str) -> Vec<PackageUpdate> {
             current: String::new(),
             available: ver.to_string(),
             security: false,
+            phased: false,
         });
     }
     packages
@@ -630,6 +741,21 @@ mod tests {
     }
 
     #[test]
+    fn apt_phased_packages_excluded_from_counts() {
+        let out = "The following upgrades have been deferred due to phasing:\n  held (1.0 => 2.0)\n  plain-held\nInst libc6 [2.35] (2.36 Ubuntu:22.04/jammy-security [arm64])\nInst held [1.0] (2.0 Ubuntu:22.04/jammy-security [arm64])\n";
+        let pkgs = parse_apt_simulate(out);
+        assert_eq!(pkgs.len(), 3);
+        assert_eq!(apt_counts(&pkgs), vec![1, 1, 2]);
+        let held = pkgs.iter().find(|p| p.name == "held").unwrap();
+        assert!(held.phased);
+        assert_eq!(held.current, "1.0");
+        assert_eq!(held.available, "2.0");
+        let plain = pkgs.iter().find(|p| p.name == "plain-held").unwrap();
+        assert!(plain.phased);
+        assert_eq!(plain.available, "");
+    }
+
+    #[test]
     fn dnf_parser_handles_wrapped_names() {
         let out = "foo.x86_64 2.0 fedora\nvery-long-package-name.x86_64\n 3.0 updates\nObsoleting Packages\nbar.x86_64 1.0 fedora\n";
         let pkgs = parse_dnf_check_update(out);
@@ -642,7 +768,9 @@ mod tests {
     fn pacman_apk_xbps_parsers() {
         let pac = parse_pacman_check_updates("linux 6.1 -> 6.2\n");
         assert_eq!(pac[0].name, "linux");
-        let apk = parse_apk_upgradable("musl-1.2.5-r3 aarch64 {musl} (MIT) [upgradable from: musl-1.2.5-r0]\n");
+        let apk = parse_apk_upgradable(
+            "musl-1.2.5-r3 aarch64 {musl} (MIT) [upgradable from: musl-1.2.5-r0]\n",
+        );
         assert_eq!(apk[0].name, "musl");
         assert_eq!(apk[0].current, "1.2.5-r0");
         assert_eq!(apk[0].available, "1.2.5-r3");

@@ -242,8 +242,22 @@ impl ZfsData {
     }
 }
 
+fn kstat_root(spl: &Path, lpl: &Path) -> PathBuf {
+    if spl.exists() {
+        return spl.to_path_buf();
+    }
+    if lpl.exists() {
+        return lpl.to_path_buf();
+    }
+    spl.to_path_buf()
+}
+
 fn proc_zfs_path() -> PathBuf {
-    PathBuf::from(get_env("PROC_ZFS_PATH").unwrap_or_else(|| "/proc/spl/kstat/zfs".into()))
+    if let Some(path) = get_env("PROC_ZFS_PATH") {
+        return PathBuf::from(path);
+    }
+    let lpl = get_env("PROC_LPL_ZFS_PATH").unwrap_or_else(|| "/proc/lpl/kstat/zfs".into());
+    kstat_root(Path::new("/proc/spl/kstat/zfs"), Path::new(&lpl))
 }
 
 fn dev_zfs_path() -> PathBuf {
@@ -253,7 +267,9 @@ fn dev_zfs_path() -> PathBuf {
 fn check_zfs_device() -> Result<(), String> {
     match fs::metadata(dev_zfs_path()) {
         Ok(_) => Ok(()),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Err("zfs utilities unavailable".into()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            Err("zfs utilities unavailable".into())
+        }
         Err(e) => Err(e.to_string()),
     }
 }
@@ -293,19 +309,12 @@ pub async fn zfs_pool_stats() -> Result<Vec<PoolStat>, String> {
         }
         return Err(e);
     }
-    let out = match zfs_command(&[
-        "zpool",
-        "list",
-        "-Hp",
-        "-o",
-        "name,size,alloc,free,health",
-    ])
-    .await
-    {
-        Ok(v) => v,
-        Err(e) if e.contains("no pools available") => return Ok(Vec::new()),
-        Err(e) => return Err(e),
-    };
+    let out =
+        match zfs_command(&["zpool", "list", "-Hp", "-o", "name,size,alloc,free,health"]).await {
+            Ok(v) => v,
+            Err(e) if e.contains("no pools available") => return Ok(Vec::new()),
+            Err(e) => return Err(e),
+        };
     let mut pools = parse_zpool_list_output(&out)?;
     if pools.is_empty() {
         return Ok(pools);
@@ -316,7 +325,13 @@ pub async fn zfs_pool_stats() -> Result<Vec<PoolStat>, String> {
 
 async fn apply_root_dataset_capacity(pools: &mut [PoolStat]) {
     let roots = match zfs_command(&[
-        "zfs", "list", "-Hp", "-d", "0", "-o", "name,used,avail,refquota",
+        "zfs",
+        "list",
+        "-Hp",
+        "-d",
+        "0",
+        "-o",
+        "name,used,avail,refquota",
     ])
     .await
     {
@@ -399,14 +414,7 @@ pub fn parse_zpool_list_output(out: &str) -> Result<Vec<PoolStat>, String> {
 
 pub async fn zfs_datasets() -> Result<Vec<Dataset>, String> {
     check_zfs_device()?;
-    let out = zfs_command(&[
-        "zfs",
-        "list",
-        "-Hp",
-        "-o",
-        "name,used,avail,mountpoint",
-    ])
-    .await?;
+    let out = zfs_command(&["zfs", "list", "-Hp", "-o", "name,used,avail,mountpoint"]).await?;
     parse_zfs_list_output(&out)
 }
 
@@ -548,7 +556,10 @@ fn read_pool_iostats(path: &Path) -> Result<(u64, u64), PoolCounterError> {
             "direct_write_bytes" => (&mut direct_write, 8),
             _ => continue,
         };
-        *target = parse_u64_err(fields[2], &format!("parsing {} in {}", fields[0], path.display()))?;
+        *target = parse_u64_err(
+            fields[2],
+            &format!("parsing {} in {}", fields[0], path.display()),
+        )?;
         found |= bit;
     }
     if found == 0 {
@@ -583,7 +594,10 @@ fn read_pool_io(path: &Path) -> Result<(u64, u64), PoolCounterError> {
                 break;
             }
             let nread = parse_u64_err(values[0], &format!("parsing nread in {}", path.display()))?;
-            let nwrite = parse_u64_err(values[1], &format!("parsing nwritten in {}", path.display()))?;
+            let nwrite = parse_u64_err(
+                values[1],
+                &format!("parsing nwritten in {}", path.display()),
+            )?;
             return Ok((nread, nwrite));
         }
     }
@@ -603,7 +617,10 @@ fn read_pool_objsets(pool_dir: &Path) -> Result<(u64, u64), String> {
         }
     }
     if paths.is_empty() {
-        return Err(format!("dataset I/O counters not found in {}", pool_dir.display()));
+        return Err(format!(
+            "dataset I/O counters not found in {}",
+            pool_dir.display()
+        ));
     }
     let mut total_read = 0u64;
     let mut total_write = 0u64;
@@ -620,7 +637,10 @@ fn read_pool_objsets(pool_dir: &Path) -> Result<(u64, u64), String> {
         }
     }
     if count == 0 {
-        return Err(format!("dataset I/O counters not found in {}", pool_dir.display()));
+        return Err(format!(
+            "dataset I/O counters not found in {}",
+            pool_dir.display()
+        ));
     }
     Ok((total_read, total_write))
 }
@@ -647,7 +667,10 @@ fn read_objset_io(path: &Path) -> Result<(u64, u64), PoolCounterError> {
                 found_r = true;
             }
             "nwritten" => {
-                nwrite = parse_u64_err(fields[2], &format!("parsing nwritten in {}", path.display()))?;
+                nwrite = parse_u64_err(
+                    fields[2],
+                    &format!("parsing nwritten in {}", path.display()),
+                )?;
                 found_w = true;
             }
             _ => {}
@@ -720,7 +743,11 @@ pub fn parse_zpool_status_output(out: &str) -> Result<Vec<PoolStatus>, String> {
         } else if trimmed == "config:" {
             in_config = true;
             in_status = false;
-        } else if in_status && !trimmed.is_empty() && (line.starts_with(' ') || line.starts_with('\t')) {
+            scan_continuation = false;
+        } else if in_status
+            && !trimmed.is_empty()
+            && (line.starts_with(' ') || line.starts_with('\t'))
+        {
             let extra = trimmed.split_whitespace().collect::<Vec<_>>().join(" ");
             current.status = format!("{} {extra}", current.status.trim());
             current.status = current.status.trim().to_string();
@@ -729,9 +756,12 @@ pub fn parse_zpool_status_output(out: &str) -> Result<Vec<PoolStatus>, String> {
         } else if scan_continuation {
             if let Some(cap) = progress_re.captures(trimmed) {
                 current.scrub.progress = format!("{}%", &cap[1]);
+                scan_continuation = false;
+            } else if !line.starts_with('\t') {
+                scan_continuation = false;
             }
-            scan_continuation = false;
-        } else if in_config && (line.is_empty() || line.starts_with(' ') || line.starts_with('\t')) {
+        } else if in_config && (line.is_empty() || line.starts_with(' ') || line.starts_with('\t'))
+        {
             if !trimmed.is_empty() && !trimmed.starts_with("NAME") {
                 if let Some(vdev) = parse_vdev_line(trimmed, &current.name) {
                     current.vdevs.push(vdev);
@@ -784,11 +814,94 @@ pub struct BtrfsFilesystem {
     pub nread: u64,
     pub nwrite: u64,
     pub devices: Vec<BtrfsDevice>,
+    pub scrub: ScrubStatus,
 }
 
 fn sysfs_btrfs_path() -> PathBuf {
     PathBuf::from(get_env("SYSFS_BTRFS_PATH").unwrap_or_else(|| "/sys/fs/btrfs".into()))
 }
+fn scrub_status_dir() -> PathBuf {
+    PathBuf::from(get_env("BTRFS_SCRUB_STATUS_DIR").unwrap_or_else(|| "/var/lib/btrfs".into()))
+}
+
+fn read_btrfs_scrub(path: &Path, raw_used: u64) -> ScrubStatus {
+    let content = fs::read_to_string(path).unwrap_or_default();
+    let Some((header, records)) = content.split_once('\n') else {
+        return ScrubStatus::default();
+    };
+    if header != "scrub status:1" || records.is_empty() {
+        return ScrubStatus::default();
+    }
+    let mut finished = true;
+    let mut canceled = false;
+    let mut errors = 0u64;
+    let mut scrubbed = 0u64;
+    for line in records.lines() {
+        let Some((_, stats)) = line.trim().split_once('|') else {
+            finished = false;
+            continue;
+        };
+        let mut done = false;
+        for field in stats.split('|') {
+            let Some((key, value)) = field.split_once(':') else {
+                continue;
+            };
+            let value = value.trim().parse::<u64>().unwrap_or(0);
+            match key {
+                "read_errors" | "csum_errors" | "verify_errors" | "super_errors" => {
+                    errors = errors.saturating_add(value);
+                }
+                "data_bytes_scrubbed" | "tree_bytes_scrubbed" => {
+                    scrubbed = scrubbed.saturating_add(value);
+                }
+                "canceled" => canceled = canceled || value > 0,
+                "finished" => done = value > 0,
+                _ => {}
+            }
+        }
+        finished = finished && done;
+    }
+    if canceled {
+        return ScrubStatus {
+            state: "CANCELED".into(),
+            progress: String::new(),
+            errors,
+        };
+    }
+    if finished {
+        return ScrubStatus {
+            state: "FINISHED".into(),
+            progress: String::new(),
+            errors,
+        };
+    }
+    let stale = fs::metadata(path)
+        .and_then(|meta| meta.modified())
+        .map(|modified| {
+            modified
+                .elapsed()
+                .map(|age| age > std::time::Duration::from_secs(60))
+                .unwrap_or(false)
+        })
+        .unwrap_or(true);
+    if stale {
+        return ScrubStatus::default();
+    }
+    let progress = if raw_used > 0 {
+        format!(
+            "{:.2}%",
+            (100.0 * scrubbed as f64 / raw_used as f64).min(100.0)
+        )
+    } else {
+        String::new()
+    };
+    ScrubStatus {
+        state: "SCANNING".into(),
+        progress,
+        errors,
+    }
+}
+
 fn mounts_path() -> PathBuf {
     PathBuf::from(get_env("PROC_MOUNTS_PATH").unwrap_or_else(|| "/proc/self/mounts".into()))
 }
@@ -849,7 +962,10 @@ fn btrfs_fs_info(path: &str) -> Option<FsInfoArgs> {
 
 fn btrfs_dev_info(path: &str, devid: u64) -> Result<(u64, bool), std::io::Error> {
     if path.is_empty() {
-        return Err(std::io::Error::new(std::io::ErrorKind::NotFound, "no accessible mountpoint"));
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            "no accessible mountpoint",
+        ));
     }
     let c_path = std::ffi::CString::new(path)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
@@ -873,7 +989,11 @@ fn btrfs_dev_info(path: &str, devid: u64) -> Result<(u64, bool), std::io::Error>
     if rc != 0 {
         return Err(err);
     }
-    let end = args.path.iter().position(|b| *b == 0).unwrap_or(args.path.len());
+    let end = args
+        .path
+        .iter()
+        .position(|b| *b == 0)
+        .unwrap_or(args.path.len());
     let name = &args.path[..end];
     let missing = name.is_empty() || name.starts_with(b"<missing");
     Ok((args.total_bytes, missing))
@@ -908,7 +1028,10 @@ pub fn btrfs_mount_id(path: &str) -> String {
 
 fn statfs_usage(path: &str) -> Result<(u64, u64), std::io::Error> {
     if path.is_empty() {
-        return Err(std::io::Error::new(std::io::ErrorKind::NotFound, "no accessible mountpoint"));
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            "no accessible mountpoint",
+        ));
     }
     let c_path = std::ffi::CString::new(path)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
@@ -918,7 +1041,10 @@ fn statfs_usage(path: &str) -> Result<(u64, u64), std::io::Error> {
         return Err(std::io::Error::last_os_error());
     }
     if stat.f_type as u32 != BTRFS_SUPER_MAGIC {
-        return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "mountpoint is not Btrfs"));
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "mountpoint is not Btrfs",
+        ));
     }
     let block_size = stat.f_bsize as u64;
     let blocks = stat.f_blocks as u64;
@@ -930,7 +1056,10 @@ fn statfs_usage(path: &str) -> Result<(u64, u64), std::io::Error> {
 }
 
 fn read_trim(path: &Path) -> String {
-    fs::read_to_string(path).unwrap_or_default().trim().to_string()
+    fs::read_to_string(path)
+        .unwrap_or_default()
+        .trim()
+        .to_string()
 }
 fn read_u64_file(path: &Path) -> Option<u64> {
     fs::read_to_string(path).ok()?.trim().parse().ok()
@@ -1011,8 +1140,15 @@ pub fn btrfs_filesystems() -> Result<Vec<BtrfsFilesystem>, String> {
     Ok(out)
 }
 
-fn read_btrfs_filesystem(dir: &Path, mounts: &HashMap<String, String>) -> Result<BtrfsFilesystem, String> {
-    let uuid = dir.file_name().and_then(|n| n.to_str()).unwrap_or("").to_string();
+fn read_btrfs_filesystem(
+    dir: &Path,
+    mounts: &HashMap<String, String>,
+) -> Result<BtrfsFilesystem, String> {
+    let uuid = dir
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("")
+        .to_string();
     let mut fsys = BtrfsFilesystem {
         uuid,
         name: read_trim(&dir.join("label")),
@@ -1025,9 +1161,17 @@ fn read_btrfs_filesystem(dir: &Path, mounts: &HashMap<String, String>) -> Result
         }
     }
     let devices_dir = dir.join("devices");
-    let devices_entries = fs::read_dir(&devices_dir).ok().map(|rd| rd.flatten().collect::<Vec<_>>());
-    let attached: i32 = devices_entries.as_ref().map(|v| v.len() as i32).unwrap_or(-1);
-    let mut mountpoint = mounts.get(&format!("uuid:{}", fsys.uuid)).cloned().unwrap_or_default();
+    let devices_entries = fs::read_dir(&devices_dir)
+        .ok()
+        .map(|rd| rd.flatten().collect::<Vec<_>>());
+    let attached: i32 = devices_entries
+        .as_ref()
+        .map(|v| v.len() as i32)
+        .unwrap_or(-1);
+    let mut mountpoint = mounts
+        .get(&format!("uuid:{}", fsys.uuid))
+        .cloned()
+        .unwrap_or_default();
     if fsys.name.is_empty() {
         fsys.name = mountpoint.clone();
     }
@@ -1060,7 +1204,9 @@ fn read_btrfs_filesystem(dir: &Path, mounts: &HashMap<String, String>) -> Result
         }
     }
     let devinfo_dir = dir.join("devinfo");
-    let devinfo_entries = fs::read_dir(&devinfo_dir).ok().map(|rd| rd.flatten().collect::<Vec<_>>());
+    let devinfo_entries = fs::read_dir(&devinfo_dir)
+        .ok()
+        .map(|rd| rd.flatten().collect::<Vec<_>>());
     let mut capacity_available = devinfo_entries
         .as_ref()
         .map(|v| !v.is_empty())
@@ -1130,6 +1276,7 @@ fn read_btrfs_filesystem(dir: &Path, mounts: &HashMap<String, String>) -> Result
             fsys.io_device = entries[0].file_name().to_string_lossy().to_string();
         }
     }
+    let raw_alloc = fsys.alloc;
     fsys.raw = true;
     if let Ok((used, available)) = statfs_usage(&mountpoint) {
         fsys.size = used.saturating_add(available);
@@ -1143,6 +1290,10 @@ fn read_btrfs_filesystem(dir: &Path, mounts: &HashMap<String, String>) -> Result
             .unwrap_or("")
             .to_string();
     }
+    fsys.scrub = read_btrfs_scrub(
+        &scrub_status_dir().join(format!("scrub.status.{}", fsys.uuid)),
+        raw_alloc,
+    );
     Ok(fsys)
 }
 
@@ -1298,7 +1449,10 @@ impl StoragePoolManager {
         }
     }
 
-    async fn collect_backend_kernel(&self, kind: &BackendKind) -> Result<Vec<PoolKernelStat>, String> {
+    async fn collect_backend_kernel(
+        &self,
+        kind: &BackendKind,
+    ) -> Result<Vec<PoolKernelStat>, String> {
         match kind {
             BackendKind::Zfs => zfs_pool_kernel_stats().await,
             BackendKind::Btrfs => {
@@ -1316,7 +1470,10 @@ impl StoragePoolManager {
         }
     }
 
-    async fn collect_backend_statuses(&self, kind: &BackendKind) -> Result<Vec<PoolStatus>, String> {
+    async fn collect_backend_statuses(
+        &self,
+        kind: &BackendKind,
+    ) -> Result<Vec<PoolStatus>, String> {
         match kind {
             BackendKind::Zfs => zfs_pool_statuses().await,
             BackendKind::Btrfs => {
@@ -1326,9 +1483,13 @@ impl StoragePoolManager {
                     .map(|f| PoolStatus {
                         name: format!("b:{}", f.uuid),
                         state: f.health.clone(),
-                        scrub: ScrubStatus {
-                            state: "NONE".into(),
-                            ..Default::default()
+                        scrub: if f.scrub.state.is_empty() {
+                            ScrubStatus {
+                                state: "NONE".into(),
+                                ..Default::default()
+                            }
+                        } else {
+                            f.scrub.clone()
                         },
                         vdevs: f
                             .devices
@@ -1351,7 +1512,10 @@ impl StoragePoolManager {
     async fn backend_pool_stats(&mut self, kind: BackendKind) -> Vec<PoolStat> {
         let stale = {
             let state = self.state_mut(&kind);
-            state.last_pool_stats.map(|t| t.elapsed() >= POOL_STATS_REFRESH).unwrap_or(true)
+            state
+                .last_pool_stats
+                .map(|t| t.elapsed() >= POOL_STATS_REFRESH)
+                .unwrap_or(true)
         };
         if !stale {
             return self.state_mut(&kind).pool_data.clone();
@@ -1369,7 +1533,10 @@ impl StoragePoolManager {
         &mut self,
         kind: BackendKind,
         pools_present: bool,
-    ) -> (HashMap<String, PoolKernelStat>, HashMap<String, PoolIoStats>) {
+    ) -> (
+        HashMap<String, PoolKernelStat>,
+        HashMap<String, PoolIoStats>,
+    ) {
         let state = self.state_mut(&kind);
         if !pools_present {
             state.kernel_samples.clear();
@@ -1492,7 +1659,12 @@ impl StoragePoolManager {
         data
     }
 
-    async fn backend_detail(&mut self, kind: BackendKind, force: bool, interval: Duration) -> ZfsData {
+    async fn backend_detail(
+        &mut self,
+        kind: BackendKind,
+        force: bool,
+        interval: Duration,
+    ) -> ZfsData {
         let needs = {
             let state = self.state_mut(&kind);
             force
@@ -1523,7 +1695,11 @@ impl StoragePoolManager {
                         };
                     }
                     return ZfsData {
-                        pools: state.detail.as_ref().map(|d| d.pools.clone()).unwrap_or_default(),
+                        pools: state
+                            .detail
+                            .as_ref()
+                            .map(|d| d.pools.clone())
+                            .unwrap_or_default(),
                         complete: false,
                         complete_backends: Vec::new(),
                     };
@@ -1557,7 +1733,13 @@ impl StoragePoolManager {
             Err(_) => HashMap::new(),
         };
         let previous_by_pool: HashMap<String, PoolDetail> = previous
-            .map(|p| p.pools.iter().cloned().map(|pool| (pool.name.clone(), pool)).collect())
+            .map(|p| {
+                p.pools
+                    .iter()
+                    .cloned()
+                    .map(|pool| (pool.name.clone(), pool))
+                    .collect()
+            })
             .unwrap_or_default();
         let mut details = Vec::with_capacity(pools.len());
         for p in pools {
@@ -1619,7 +1801,10 @@ impl StoragePoolManager {
         for (device, mountpoint) in filesystems {
             identities.insert(device.clone(), mount_id(mountpoint));
         }
-        for (kind, state) in [(BackendKind::Zfs, &self.zfs), (BackendKind::Btrfs, &self.btrfs)] {
+        for (kind, state) in [
+            (BackendKind::Zfs, &self.zfs),
+            (BackendKind::Btrfs, &self.btrfs),
+        ] {
             let _ = kind;
             for pool in &state.pool_data {
                 if pool.mount_id.is_empty() {
@@ -1666,7 +1851,9 @@ mod tests {
         assert_eq!(pools[0].name, "tank");
         assert_eq!(pools[0].size, 150);
         assert_eq!(pools[0].health, "ONLINE");
-        assert!(parse_zpool_list_output("no pools available").unwrap().is_empty());
+        assert!(parse_zpool_list_output("no pools available")
+            .unwrap()
+            .is_empty());
     }
 
     #[test]
@@ -1697,6 +1884,77 @@ mod tests {
     }
 
     #[test]
+    fn zpool_scrub_progress_on_later_line() {
+        let out = "  pool: tank\n state: ONLINE\n  scan: scrub in progress since Wed Dec 30 00:00:00 2026\n\t1.00G scanned at 100M/s, 2.00G issued at 100M/s, 4.00G total\n\t0B repaired, 16.91% done, 00:00:04 to go\nconfig:\n\n\tNAME STATE READ WRITE CKSUM\n\ttank ONLINE 0 0 0\n";
+        let pools = parse_zpool_status_output(out).unwrap();
+        assert_eq!(pools[0].scrub.state, "SCANNING");
+        assert_eq!(pools[0].scrub.progress, "16.91%");
+    }
+
+    #[test]
+    fn kstat_root_falls_back_to_lpl() {
+        let dir = tempfile::tempdir().unwrap();
+        let spl = dir.path().join("spl");
+        let lpl = dir.path().join("lpl");
+        std::fs::create_dir_all(&lpl).unwrap();
+        assert_eq!(kstat_root(&spl, &lpl), lpl);
+        std::fs::create_dir_all(&spl).unwrap();
+        assert_eq!(kstat_root(&spl, &lpl), spl);
+    }
+
+    #[test]
+    fn btrfs_scrub_record() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("scrub.status.test");
+        let record = |devid: u32, read: u64, csum: u64, sup: u64, canceled: u64, finished: u64| {
+            format!("uuid:{devid}|data_bytes_scrubbed:4096|tree_bytes_scrubbed:1024|read_errors:{read}|csum_errors:{csum}|verify_errors:1|super_errors:{sup}|canceled:{canceled}|finished:{finished}\n")
+        };
+        assert_eq!(read_btrfs_scrub(&path, 0).state, "");
+        std::fs::write(
+            &path,
+            format!(
+                "scrub status:1\n{}{}",
+                record(1, 0, 0, 0, 0, 1),
+                record(2, 2, 3, 1, 0, 1)
+            ),
+        )
+        .unwrap();
+        let scrub = read_btrfs_scrub(&path, 20480);
+        assert_eq!(scrub.state, "FINISHED");
+        assert_eq!(scrub.errors, 8);
+        std::fs::write(
+            &path,
+            format!(
+                "scrub status:1\n{}{}",
+                record(1, 0, 0, 0, 0, 1),
+                record(2, 0, 0, 0, 1, 0)
+            ),
+        )
+        .unwrap();
+        assert_eq!(read_btrfs_scrub(&path, 20480).state, "CANCELED");
+        std::fs::write(
+            &path,
+            format!(
+                "scrub status:1\n{}{}",
+                record(1, 0, 0, 0, 0, 1),
+                record(2, 0, 0, 0, 0, 0)
+            ),
+        )
+        .unwrap();
+        let scrub = read_btrfs_scrub(&path, 20480);
+        assert_eq!(scrub.state, "SCANNING");
+        assert_eq!(scrub.progress, "50.00%");
+        assert_eq!(read_btrfs_scrub(&path, 4096).progress, "100.00%");
+        assert_eq!(read_btrfs_scrub(&path, 0).progress, "");
+        std::fs::write(
+            &path,
+            format!("scrub status:2\n{}", record(1, 0, 0, 0, 0, 1)),
+        )
+        .unwrap();
+        assert_eq!(read_btrfs_scrub(&path, 20480).state, "");
+    }
+
+    #[test]
     fn detail_encoding_uses_json_field_names() {
         let data = ZfsData {
             pools: vec![PoolDetail {
@@ -1711,8 +1969,12 @@ mod tests {
         let bytes = crate::wire::encode_value(&value).unwrap();
         let decoded = crate::wire::decode_value(&bytes).unwrap();
         let entries = crate::wire::value_as_map(&decoded).unwrap();
-        assert!(entries.iter().any(|(k, _)| k == &Value::Text("complete".into())));
-        assert!(entries.iter().any(|(k, _)| k == &Value::Text("pools".into())));
+        assert!(entries
+            .iter()
+            .any(|(k, _)| k == &Value::Text("complete".into())));
+        assert!(entries
+            .iter()
+            .any(|(k, _)| k == &Value::Text("pools".into())));
         assert!(entries
             .iter()
             .any(|(k, _)| k == &Value::Text("completeBackends".into())));

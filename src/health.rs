@@ -1,8 +1,11 @@
 use std::fs::{self, File};
 use std::path::PathBuf;
+use std::sync::Mutex;
 use std::time::{Duration, SystemTime};
 
 const HEALTH_FILENAME: &str = "beszel_health";
+
+static WRITTEN: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
 
 fn health_file_paths() -> Vec<PathBuf> {
     let tmp = std::env::temp_dir().join(HEALTH_FILENAME);
@@ -42,7 +45,13 @@ pub fn update() -> Result<(), String> {
     let mut last_err = String::from("no writable health file location");
     for path in health_file_paths() {
         match File::create(&path) {
-            Ok(_) => return Ok(()),
+            Ok(_) => {
+                let mut written = WRITTEN.lock().unwrap();
+                if !written.contains(&path) {
+                    written.push(path);
+                }
+                return Ok(());
+            }
             Err(e) => last_err = e.to_string(),
         }
     }
@@ -51,12 +60,14 @@ pub fn update() -> Result<(), String> {
 
 /// Remove health files on shutdown.
 pub fn cleanup() -> Result<(), String> {
-    for path in health_file_paths() {
-        if let Err(e) = fs::remove_file(&path) {
+    let mut written = WRITTEN.lock().unwrap();
+    while !written.is_empty() {
+        if let Err(e) = fs::remove_file(&written[0]) {
             if e.kind() != std::io::ErrorKind::NotFound {
                 return Err(e.to_string());
             }
         }
+        written.remove(0);
     }
     Ok(())
 }

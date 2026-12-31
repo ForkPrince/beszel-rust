@@ -1,7 +1,6 @@
 //! Network monitor probes, scheduling, history and certificate tracking.
 
 use crate::config::resolve_host;
-use crate::monitoring::run_command;
 use crate::wire::{MonitorConfig, MonitorResult, MonitorSyncRequest};
 use ciborium::Value;
 use rand::Rng;
@@ -111,8 +110,8 @@ impl Aggregate {
         if self.total_count == 0 {
             0.0
         } else {
-            let v = (self.total_count - self.success_count) as f64 / self.total_count as f64
-                * 10000.0;
+            let v =
+                (self.total_count - self.success_count) as f64 / self.total_count as f64 * 10000.0;
             v.round() / 100.0
         }
     }
@@ -326,10 +325,7 @@ impl ResumeGuard {
         }
         observe(&mut inner, now_ms());
         let now = inner.last_tick_ms;
-        (
-            inner.generation,
-            now >= inner.pause_until_ms,
-        )
+        (inner.generation, now >= inner.pause_until_ms)
     }
 }
 
@@ -354,60 +350,174 @@ const ICMP_RAW: u8 = 1;
 const ICMP_DGRAM: u8 = 2;
 const ICMP_EXEC: u8 = 3;
 
-const NETWORK_MONITOR_USER_AGENT: &str =
-    "Beszel-Agent/0.21.2 (+https://beszel.dev)";
+const NETWORK_MONITOR_USER_AGENT: &str = "Beszel-Agent/0.21.2 (+https://beszel.dev)";
+
+const IP_VERSION_AUTO: u8 = 0;
+const IP_VERSION_4: u8 = 4;
+const IP_VERSION_6: u8 = 6;
+
+fn valid_ip_version(v: u8) -> bool {
+    v == IP_VERSION_AUTO || v == IP_VERSION_4 || v == IP_VERSION_6
+}
+
+fn no_address_error(ip_version: u8, host: &str) -> String {
+    if ip_version == IP_VERSION_AUTO {
+        format!("no address found for {host}")
+    } else {
+        format!("no IPv{ip_version} address for {host}")
+    }
+}
+
+fn ip_matches_version(ip: &IpAddr, ip_version: u8) -> bool {
+    match ip_version {
+        IP_VERSION_4 => ip.is_ipv4(),
+        IP_VERSION_6 => ip.is_ipv6(),
+        _ => true,
+    }
+}
+
+fn filter_ips(ips: Vec<IpAddr>, ip_version: u8, host: &str) -> Result<Vec<IpAddr>, String> {
+    let mut out: Vec<IpAddr> = Vec::new();
+    for ip in ips {
+        if ip_matches_version(&ip, ip_version) && !out.contains(&ip) {
+            out.push(ip);
+        }
+    }
+    if out.is_empty() {
+        return Err(no_address_error(ip_version, host));
+    }
+    Ok(out)
+}
+
+fn split_zone(target: &str) -> (&str, Option<&str>) {
+    match target.split_once('%') {
+        Some((host, zone)) if !zone.is_empty() => (host, Some(zone)),
+        _ => (target, None),
+    }
+}
+
+fn lookup_error(err: &std::io::Error, ip_version: u8, host: &str) -> String {
+    let message = err.to_string();
+    if err.kind() == std::io::ErrorKind::TimedOut {
+        return format!("DNS lookup for {host} timed out");
+    }
+    for marker in [
+        "failed to lookup address information",
+        "Name or service not known",
+        "Temporary failure in name resolution",
+        "nodename nor servname",
+        "No address associated with hostname",
+        "no such host",
+    ] {
+        if message.contains(marker) {
+            return no_address_error(ip_version, host);
+        }
+    }
+    format!("DNS lookup for {host} failed: {message}")
+}
+
+async fn lookup_monitor_ips(
+    host: &str,
+    ip_version: u8,
+    deadline: Instant,
+) -> Result<Vec<IpAddr>, String> {
+    let (bare, _) = split_zone(host);
+    if let Ok(ip) = bare.parse::<IpAddr>() {
+        return filter_ips(vec![ip], ip_version, host);
+    }
+    let addrs = tokio::time::timeout_at(
+        tokio::time::Instant::from_std(deadline),
+        tokio::net::lookup_host((bare, 0)),
+    )
+    .await
+    .map_err(|_| format!("DNS lookup for {host} timed out"))?
+    .map_err(|e| lookup_error(&e, ip_version, host))?;
+    filter_ips(addrs.map(|a| a.ip()).collect(), ip_version, host)
+}
+
+fn zone_scope_id(zone: Option<&str>) -> u32 {
+    let Some(zone) = zone else { return 0 };
+    if let Ok(id) = zone.parse::<u32>() {
+        return id;
+    }
+    let Ok(name) = std::ffi::CString::new(zone) else {
+        return 0;
+    };
+    unsafe { libc::if_nametoindex(name.as_ptr()) }
+}
+
+struct FamilyResolver {
+    ip_version: u8,
+}
+
+impl reqwest::dns::Resolve for FamilyResolver {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        let ip_version = self.ip_version;
+        let host = name.as_str().to_string();
+        Box::pin(async move {
+            let deadline = Instant::now() + Duration::from_secs(30);
+            let ips = lookup_monitor_ips(&host, ip_version, deadline)
+                .await
+                .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> { e.into() })?;
+            let addrs: reqwest::dns::Addrs =
+                Box::new(ips.into_iter().map(|ip| SocketAddr::new(ip, 0)));
+            Ok(addrs)
+        })
+    }
+}
 
 #[derive(Clone)]
 struct ProbeContext {
-    http: reqwest::Client,
-    insecure: reqwest::Client,
+    clients: HashMap<(u8, bool), reqwest::Client>,
 }
 
 impl ProbeContext {
     fn new() -> Self {
-        let http = reqwest::Client::builder()
-            .timeout(MAX_PROBE_TIMEOUT)
-            .build()
-            .unwrap_or_else(|_| reqwest::Client::new());
-        let insecure = reqwest::Client::builder()
-            .timeout(MAX_PROBE_TIMEOUT)
-            .danger_accept_invalid_certs(true)
-            .build()
-            .unwrap_or_else(|_| reqwest::Client::new());
-        Self { http, insecure }
+        let mut clients = HashMap::new();
+        for ip_version in [IP_VERSION_AUTO, IP_VERSION_4, IP_VERSION_6] {
+            for skip_tls_verify in [false, true] {
+                let mut builder = reqwest::Client::builder()
+                    .timeout(MAX_PROBE_TIMEOUT)
+                    .dns_resolver(Arc::new(FamilyResolver { ip_version }));
+                if skip_tls_verify {
+                    builder = builder.danger_accept_invalid_certs(true);
+                }
+                let client = builder.build().unwrap_or_else(|_| reqwest::Client::new());
+                clients.insert((ip_version, skip_tls_verify), client);
+            }
+        }
+        Self { clients }
     }
 
     async fn probe(&self, config: &MonitorConfig) -> Result<i64, String> {
+        if !valid_ip_version(config.ip_version) {
+            return Err(format!("unknown monitor IP version: {}", config.ip_version));
+        }
         match config.protocol.as_str() {
-            "icmp" => monitor_icmp(&config.target).await,
-            "tcp" => monitor_tcp(&config.target, config.port).await,
+            "icmp" => monitor_icmp(&config.target, config.ip_version).await,
+            "tcp" => monitor_tcp(&config.target, config.port, config.ip_version).await,
             "http" => {
-                let client = if config.skip_tls_verify {
-                    &self.insecure
-                } else {
-                    &self.http
-                };
-                monitor_http(client, &config.target).await
+                let client = &self.clients[&(config.ip_version, config.skip_tls_verify)];
+                monitor_http(client, config).await
             }
-            "dns" => monitor_dns(&config.target, &config.server).await,
+            "dns" => monitor_dns(&config.target, &config.server, config.ip_version).await,
             other => Err(format!("unknown monitor protocol: {other}")),
         }
     }
 }
 
-async fn monitor_tcp(target: &str, port: u16) -> Result<i64, String> {
+async fn monitor_tcp(target: &str, port: u16, ip_version: u8) -> Result<i64, String> {
     let deadline = Instant::now() + Duration::from_secs(3);
-    let lookup = tokio::time::timeout_at(
-        tokio::time::Instant::from_std(deadline),
-        tokio::net::lookup_host((target, port)),
-    )
-    .await
-    .map_err(|_| "TCP monitor DNS lookup timed out".to_string())?
-    .map_err(|e| e.to_string())?;
-    let addrs: Vec<SocketAddr> = lookup.collect();
-    if addrs.is_empty() {
-        return Err("no addresses resolved for TCP monitor".into());
-    }
+    let ips = lookup_monitor_ips(target, ip_version, deadline).await?;
+    let (_, zone) = split_zone(target);
+    let scope_id = zone_scope_id(zone);
+    let addrs: Vec<SocketAddr> = ips
+        .into_iter()
+        .map(|ip| match ip {
+            IpAddr::V6(v6) => SocketAddr::V6(std::net::SocketAddrV6::new(v6, port, 0, scope_id)),
+            IpAddr::V4(v4) => SocketAddr::V4(std::net::SocketAddrV4::new(v4, port)),
+        })
+        .collect();
     let start = Instant::now();
     let mut last_err = String::new();
     for (i, addr) in addrs.iter().enumerate() {
@@ -417,7 +527,12 @@ async fn monitor_tcp(target: &str, port: u16) -> Result<i64, String> {
         }
         let remaining = deadline.saturating_duration_since(now);
         let per = remaining / (addrs.len() - i) as u32;
-        match tokio::time::timeout(per.max(Duration::from_millis(1)), tokio::net::TcpStream::connect(*addr)).await {
+        match tokio::time::timeout(
+            per.max(Duration::from_millis(1)),
+            tokio::net::TcpStream::connect(*addr),
+        )
+        .await
+        {
             Ok(Ok(stream)) => {
                 drop(stream);
                 return Ok(start.elapsed().as_micros() as i64);
@@ -442,17 +557,57 @@ impl StringExt for String {
     }
 }
 
-async fn monitor_http(client: &reqwest::Client, target: &str) -> Result<i64, String> {
+fn http_status_accepted(spec: &str, code: u16) -> bool {
+    if spec.is_empty() {
+        return code < 400;
+    }
+    for entry in spec.split(',') {
+        let entry = entry.trim();
+        let (low, high, is_range) = match entry.split_once('-') {
+            Some((low, high)) => (low, high, true),
+            None => (entry, entry, false),
+        };
+        let Ok(first) = low.trim().parse::<i64>() else {
+            continue;
+        };
+        let last = if is_range {
+            let Ok(last) = high.trim().parse::<i64>() else {
+                continue;
+            };
+            last
+        } else {
+            first
+        };
+        if i64::from(code) >= first && i64::from(code) <= last {
+            return true;
+        }
+    }
+    false
+}
+
+async fn monitor_http(client: &reqwest::Client, config: &MonitorConfig) -> Result<i64, String> {
+    if config.ip_version != IP_VERSION_AUTO {
+        if let Ok(parsed) = url::Url::parse(&config.target) {
+            if let Some(host) = parsed.host_str() {
+                let bare = host.trim_start_matches('[').trim_end_matches(']');
+                if let Ok(ip) = bare.parse::<IpAddr>() {
+                    if !ip_matches_version(&ip, config.ip_version) {
+                        return Err(no_address_error(config.ip_version, bare));
+                    }
+                }
+            }
+        }
+    }
     let start = Instant::now();
     let response = client
-        .get(target)
+        .get(&config.target)
         .header(reqwest::header::USER_AGENT, NETWORK_MONITOR_USER_AGENT)
         .send()
         .await
         .map_err(|e| e.to_string())?;
     let status = response.status();
     drop(response);
-    if status.as_u16() >= 400 {
+    if !http_status_accepted(&config.status_codes, status.as_u16()) {
         let reason = status.canonical_reason().unwrap_or("");
         let status_line = if reason.is_empty() {
             format!("{}", status.as_u16())
@@ -464,23 +619,15 @@ async fn monitor_http(client: &reqwest::Client, target: &str) -> Result<i64, Str
     Ok(start.elapsed().as_micros() as i64)
 }
 
-async fn monitor_dns(target: &str, server: &str) -> Result<i64, String> {
+async fn monitor_dns(target: &str, server: &str, ip_version: u8) -> Result<i64, String> {
     let deadline = Instant::now() + Duration::from_secs(3);
-    if target.parse::<IpAddr>().is_ok() {
-        return Ok(0);
-    }
     let start = Instant::now();
     if server.is_empty() {
-        let mut result = tokio::time::timeout_at(
-            tokio::time::Instant::from_std(deadline),
-            tokio::net::lookup_host((target, 0)),
-        )
-        .await
-        .map_err(|_| "DNS lookup timed out".to_string())?
-        .map_err(|e| e.to_string())?;
-        if result.next().is_none() {
-            return Err("no addresses resolved".into());
-        }
+        lookup_monitor_ips(target, ip_version, deadline).await?;
+        return Ok(start.elapsed().as_micros() as i64);
+    }
+    if let Ok(ip) = target.parse::<IpAddr>() {
+        filter_ips(vec![ip], ip_version, target)?;
         return Ok(start.elapsed().as_micros() as i64);
     }
     let (host, port) = split_host_port(server, 53);
@@ -505,13 +652,22 @@ async fn monitor_dns(target: &str, server: &str) -> Result<i64, String> {
         }
     };
     let dest = SocketAddr::new(server_ip, port);
-    for qtype in [1u16, 28u16] {
+    let qtypes: &[u16] = match ip_version {
+        IP_VERSION_4 => &[1],
+        IP_VERSION_6 => &[28],
+        _ => &[1, 28],
+    };
+    for &qtype in qtypes {
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
             return Err("DNS query timed out".into());
         }
         let query = build_dns_query(target, qtype)?;
-        let bind_addr = if dest.is_ipv6() { "[::]:0" } else { "0.0.0.0:0" };
+        let bind_addr = if dest.is_ipv6() {
+            "[::]:0"
+        } else {
+            "0.0.0.0:0"
+        };
         let sock = tokio::net::UdpSocket::bind(bind_addr)
             .await
             .map_err(|e| e.to_string())?;
@@ -534,7 +690,7 @@ async fn monitor_dns(target: &str, server: &str) -> Result<i64, String> {
             Err(_) => {}
         }
     }
-    Err("DNS query failed".into())
+    Err(no_address_error(ip_version, target))
 }
 
 fn split_host_port(input: &str, default_port: u16) -> (String, u16) {
@@ -577,30 +733,19 @@ fn build_dns_query(target: &str, qtype: u16) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
-async fn monitor_icmp(target: &str) -> Result<i64, String> {
+async fn monitor_icmp(target: &str, ip_version: u8) -> Result<i64, String> {
     let deadline = Instant::now() + Duration::from_secs(3);
-    let ip = if let Ok(ip) = target.parse::<IpAddr>() {
-        ip
+    let ips = lookup_monitor_ips(target, ip_version, deadline).await?;
+    let ip = if ip_version == IP_VERSION_6 {
+        ips[0]
     } else {
-        match tokio::time::timeout_at(
-            tokio::time::Instant::from_std(deadline),
-            tokio::net::lookup_host((target, 0)),
-        )
-        .await
-        {
-            Ok(Ok(addrs)) => {
-                let addrs: Vec<SocketAddr> = addrs.collect();
-                addrs
-                    .iter()
-                    .find(|a| a.is_ipv4())
-                    .or_else(|| addrs.first())
-                    .map(|a| a.ip())
-                    .ok_or_else(|| "no addresses resolved".to_string())?
-            }
-            Ok(Err(e)) => return Err(e.to_string()),
-            Err(_) => return Err("ICMP resolve timed out".into()),
-        }
+        ips.iter()
+            .find(|ip| ip.is_ipv4())
+            .copied()
+            .unwrap_or(ips[0])
     };
+    let (_, zone) = split_zone(target);
+    let scope_id = zone_scope_id(zone);
     let is_v6 = ip.is_ipv6();
     let mode_static = if is_v6 { &ICMP_MODE_V6 } else { &ICMP_MODE_V4 };
     let mut mode = mode_static.load(Ordering::SeqCst);
@@ -612,7 +757,7 @@ async fn monitor_icmp(target: &str) -> Result<i64, String> {
         ICMP_RAW | ICMP_DGRAM => {
             let remaining = deadline.saturating_duration_since(Instant::now());
             let result = tokio::task::spawn_blocking(move || {
-                native_icmp_probe(ip, mode == ICMP_RAW, remaining)
+                native_icmp_probe(ip, scope_id, mode == ICMP_RAW, remaining)
             })
             .await
             .map_err(|e| e.to_string())?;
@@ -627,19 +772,37 @@ async fn monitor_icmp(target: &str) -> Result<i64, String> {
     }
 }
 
+fn icmp_sockets_denied(raw_errno: i32, dgram_errno: i32) -> bool {
+    let denied = |e: i32| e == libc::EPERM || e == libc::EACCES;
+    denied(raw_errno) && denied(dgram_errno)
+}
+
 fn detect_icmp_mode(is_v6: bool) -> u8 {
     unsafe {
         let domain = if is_v6 { libc::AF_INET6 } else { libc::AF_INET };
-        let proto = if is_v6 { libc::IPPROTO_ICMPV6 } else { libc::IPPROTO_ICMP };
+        let proto = if is_v6 {
+            libc::IPPROTO_ICMPV6
+        } else {
+            libc::IPPROTO_ICMP
+        };
         let raw = libc::socket(domain, libc::SOCK_RAW, proto);
         if raw >= 0 {
             libc::close(raw);
             return ICMP_RAW;
         }
+        let raw_errno = *libc::__errno_location();
         let dgram = libc::socket(domain, libc::SOCK_DGRAM, proto);
         if dgram >= 0 {
             libc::close(dgram);
             return ICMP_DGRAM;
+        }
+        let dgram_errno = *libc::__errno_location();
+        if icmp_sockets_denied(raw_errno, dgram_errno) {
+            log::warn!(
+                "ICMP sockets not permitted, using ping command family={} gid={} help=https://beszel.dev/guide/network-monitors#icmp",
+                if is_v6 { "IPv6" } else { "IPv4" },
+                libc::getgid()
+            );
         }
     }
     ICMP_EXEC
@@ -675,11 +838,24 @@ fn build_echo_packet(is_v6: bool, id: u16, seq: u16, token: &[u8; 16]) -> Vec<u8
     packet
 }
 
-fn native_icmp_probe(ip: IpAddr, raw: bool, timeout: Duration) -> Result<i64, String> {
+fn native_icmp_probe(
+    ip: IpAddr,
+    scope_id: u32,
+    raw: bool,
+    timeout: Duration,
+) -> Result<i64, String> {
     let is_v6 = ip.is_ipv6();
     let family = if is_v6 { libc::AF_INET6 } else { libc::AF_INET };
-    let sock_type = if raw { libc::SOCK_RAW } else { libc::SOCK_DGRAM };
-    let proto = if is_v6 { libc::IPPROTO_ICMPV6 } else { libc::IPPROTO_ICMP };
+    let sock_type = if raw {
+        libc::SOCK_RAW
+    } else {
+        libc::SOCK_DGRAM
+    };
+    let proto = if is_v6 {
+        libc::IPPROTO_ICMPV6
+    } else {
+        libc::IPPROTO_ICMP
+    };
     let fd = unsafe { libc::socket(family, sock_type, proto) };
     if fd < 0 {
         return Err("create ICMP socket failed".into());
@@ -692,18 +868,33 @@ fn native_icmp_probe(ip: IpAddr, raw: bool, timeout: Duration) -> Result<i64, St
             let rc = if is_v6 {
                 let mut addr: libc::sockaddr_in6 = unsafe { std::mem::zeroed() };
                 addr.sin6_family = libc::AF_INET6 as u16;
-                unsafe { libc::bind(fd, &addr as *const _ as *const libc::sockaddr, std::mem::size_of::<libc::sockaddr_in6>() as u32) }
+                unsafe {
+                    libc::bind(
+                        fd,
+                        &addr as *const _ as *const libc::sockaddr,
+                        std::mem::size_of::<libc::sockaddr_in6>() as u32,
+                    )
+                }
             } else {
                 let mut addr: libc::sockaddr_in = unsafe { std::mem::zeroed() };
                 addr.sin_family = libc::AF_INET as u16;
-                unsafe { libc::bind(fd, &addr as *const _ as *const libc::sockaddr, std::mem::size_of::<libc::sockaddr_in>() as u32) }
+                unsafe {
+                    libc::bind(
+                        fd,
+                        &addr as *const _ as *const libc::sockaddr,
+                        std::mem::size_of::<libc::sockaddr_in>() as u32,
+                    )
+                }
             };
             if rc != 0 {
                 return Err("bind ICMP socket failed".into());
             }
             let mut addr: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
             let mut len = std::mem::size_of::<libc::sockaddr_storage>() as libc::socklen_t;
-            if unsafe { libc::getsockname(fd, &mut addr as *mut _ as *mut libc::sockaddr, &mut len) } != 0 {
+            if unsafe {
+                libc::getsockname(fd, &mut addr as *mut _ as *mut libc::sockaddr, &mut len)
+            } != 0
+            {
                 return Err("getsockname failed".into());
             }
             if is_v6 {
@@ -726,14 +917,29 @@ fn native_icmp_probe(ip: IpAddr, raw: bool, timeout: Duration) -> Result<i64, St
                 if let IpAddr::V6(v6) = ip {
                     addr.sin6_addr.s6_addr = v6.octets();
                 }
-                libc::sendto(fd, packet.as_ptr() as *const _, packet.len(), 0, &addr as *const _ as *const libc::sockaddr, std::mem::size_of::<libc::sockaddr_in6>() as u32)
+                addr.sin6_scope_id = scope_id;
+                libc::sendto(
+                    fd,
+                    packet.as_ptr() as *const _,
+                    packet.len(),
+                    0,
+                    &addr as *const _ as *const libc::sockaddr,
+                    std::mem::size_of::<libc::sockaddr_in6>() as u32,
+                )
             } else {
                 let mut addr: libc::sockaddr_in = std::mem::zeroed();
                 addr.sin_family = libc::AF_INET as u16;
                 if let IpAddr::V4(v4) = ip {
                     addr.sin_addr.s_addr = u32::from_ne_bytes(v4.octets());
                 }
-                libc::sendto(fd, packet.as_ptr() as *const _, packet.len(), 0, &addr as *const _ as *const libc::sockaddr, std::mem::size_of::<libc::sockaddr_in>() as u32)
+                libc::sendto(
+                    fd,
+                    packet.as_ptr() as *const _,
+                    packet.len(),
+                    0,
+                    &addr as *const _ as *const libc::sockaddr,
+                    std::mem::size_of::<libc::sockaddr_in>() as u32,
+                )
             }
         };
         if sent < 0 {
@@ -748,7 +954,11 @@ fn native_icmp_probe(ip: IpAddr, raw: bool, timeout: Duration) -> Result<i64, St
             if remaining.is_zero() {
                 return Err("ICMP timed out".into());
             }
-            let mut pfd = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
+            let mut pfd = libc::pollfd {
+                fd,
+                events: libc::POLLIN,
+                revents: 0,
+            };
             let prc = unsafe { libc::poll(&mut pfd, 1, remaining.as_millis().min(3000) as i32) };
             if prc <= 0 {
                 if Instant::now().duration_since(start) >= timeout {
@@ -762,7 +972,9 @@ fn native_icmp_probe(ip: IpAddr, raw: bool, timeout: Duration) -> Result<i64, St
             }
             let n = n as usize;
             let offset = if raw && !is_v6 {
-                if n < 20 { continue; }
+                if n < 20 {
+                    continue;
+                }
                 ((buf[0] & 0x0f) as usize) * 4
             } else {
                 0
@@ -803,21 +1015,26 @@ fn parse_ping_response(output: &str) -> Result<i64, String> {
 
 async fn monitor_icmp_exec(target: &str, is_v6: bool) -> Result<i64, String> {
     let family = if is_v6 { "-6" } else { "-4" };
-    let (out, err, ok) = run_command(
-        "ping",
-        &[family, "-n", "-c", "1", target],
+    let output = tokio::time::timeout(
         Duration::from_secs(3),
+        tokio::process::Command::new("ping")
+            .args([family, "-n", "-c", "1", target])
+            .env("LC_ALL", "C")
+            .stdin(std::process::Stdio::null())
+            .output(),
     )
     .await
-    .map_err(|e| e.to_string())?;
-    if !ok {
-        return Err(if err.trim().is_empty() {
-            "ping failed".into()
-        } else {
-            format!("ping failed: {}", err.trim())
-        });
+    .map_err(|_| "ping failed: command timed out".to_string())?
+    .map_err(|e| format!("ping failed: {e}"))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let msg = stderr.trim().lines().next().unwrap_or("");
+        if msg.is_empty() {
+            return Err(format!("ping failed: {}", output.status));
+        }
+        return Err(format!("ping failed: {}: {msg}", output.status));
     }
-    parse_ping_response(&out)
+    parse_ping_response(&String::from_utf8_lossy(&output.stdout))
 }
 
 // ---------------------------------------------------------------------------
@@ -879,10 +1096,12 @@ fn cert_check_enabled(config: &MonitorConfig) -> bool {
         && config.target[..8].eq_ignore_ascii_case("https://")
 }
 
-async fn check_cert(target: &str) -> Result<CertInfo, String> {
+async fn check_cert(target: &str, ip_version: u8) -> Result<CertInfo, String> {
     let parsed = url::Url::parse(target).map_err(|e| e.to_string())?;
     if !parsed.scheme().eq_ignore_ascii_case("https") {
-        return Err(format!("certificate check requires an https target: {target}"));
+        return Err(format!(
+            "certificate check requires an https target: {target}"
+        ));
     }
     let host = parsed
         .host_str()
@@ -890,15 +1109,27 @@ async fn check_cert(target: &str) -> Result<CertInfo, String> {
         .ok_or_else(|| format!("missing host in target: {target}"))?
         .to_string();
     let port = parsed.port().unwrap_or(443);
-    let addrs = tokio::net::lookup_host((host.as_str(), port))
+    let deadline = Instant::now() + MAX_PROBE_TIMEOUT;
+    let ips = lookup_monitor_ips(&host, ip_version, deadline).await?;
+    let mut tcp = None;
+    let mut last_err = String::new();
+    for ip in ips {
+        let addr = SocketAddr::new(ip, port);
+        match tokio::time::timeout_at(
+            tokio::time::Instant::from_std(deadline),
+            tokio::net::TcpStream::connect(addr),
+        )
         .await
-        .map_err(|e| e.to_string())?
-        .collect::<Vec<_>>();
-    let addr = addrs.first().copied().ok_or_else(|| "no addresses".to_string())?;
-    let tcp = tokio::time::timeout(MAX_PROBE_TIMEOUT, tokio::net::TcpStream::connect(addr))
-        .await
-        .map_err(|_| "certificate connection timed out".to_string())?
-        .map_err(|e| e.to_string())?;
+        {
+            Ok(Ok(stream)) => {
+                tcp = Some(stream);
+                break;
+            }
+            Ok(Err(e)) => last_err = e.to_string(),
+            Err(_) => last_err = "certificate connection timed out".to_string(),
+        }
+    }
+    let tcp = tcp.ok_or_else(|| last_err.if_empty("certificate connection failed"))?;
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let mut config = rustls::ClientConfig::builder_with_provider(Arc::new(
         rustls::crypto::aws_lc_rs::default_provider(),
@@ -919,7 +1150,9 @@ async fn check_cert(target: &str) -> Result<CertInfo, String> {
     let certs = connection
         .peer_certificates()
         .ok_or_else(|| "no peer certificates".to_string())?;
-    let leaf = certs.first().ok_or_else(|| "no peer certificates".to_string())?;
+    let leaf = certs
+        .first()
+        .ok_or_else(|| "no peer certificates".to_string())?;
     parse_x509_leaf(leaf.as_ref())
 }
 
@@ -1005,12 +1238,16 @@ fn parse_issuer_cn(issuer: &[u8]) -> String {
         if tag != 0x31 {
             continue;
         }
-        let Some(attrs) = tlv_children(set_content) else { continue };
+        let Some(attrs) = tlv_children(set_content) else {
+            continue;
+        };
         for (t, seq_content) in attrs {
             if t != 0x30 {
                 continue;
             }
-            let Some(parts) = tlv_children(seq_content) else { continue };
+            let Some(parts) = tlv_children(seq_content) else {
+                continue;
+            };
             if parts.len() < 2 {
                 continue;
             }
@@ -1027,7 +1264,8 @@ fn parse_x509_leaf(der: &[u8]) -> Result<CertInfo, String> {
     if tag != 0x30 {
         return Err("invalid certificate".into());
     }
-    let cert_children = tlv_children(cert_content).ok_or_else(|| "invalid certificate".to_string())?;
+    let cert_children =
+        tlv_children(cert_content).ok_or_else(|| "invalid certificate".to_string())?;
     let tbs_content = cert_children
         .first()
         .filter(|(t, _)| *t == 0x30)
@@ -1214,7 +1452,7 @@ impl MonitorTask {
             }
             cert.checking = true;
         }
-        let info = check_cert(&self.config.target).await;
+        let info = check_cert(&self.config.target, self.config.ip_version).await;
         let mut cert = self.cert.lock().unwrap();
         cert.checking = false;
         if !self.alive.load(Ordering::SeqCst) {
@@ -1227,7 +1465,10 @@ impl MonitorTask {
                 cert.unsent = true;
             }
             Err(err) => {
-                log::warn!("certificate check failed: err={err} target={}", self.config.target);
+                log::warn!(
+                    "certificate check failed: err={err} target={}",
+                    self.config.target
+                );
             }
         }
     }
@@ -1245,7 +1486,6 @@ impl MonitorTask {
         cert.cert.clone()
     }
 }
-
 
 async fn wait_for_run(run: Arc<MonitorRun>) -> Option<MonitorResult> {
     let mut rx = run.result_tx.subscribe();
@@ -1448,8 +1688,7 @@ impl MonitorManager {
                     return Err("missing monitor ID for delete".into());
                 }
                 self.delete_monitor(&req.config.id);
-                Ok(())
-                .map(|_| None)
+                Ok(()).map(|_| None)
             }
             other => Err(format!("unknown monitor sync action: {other}")),
         }
@@ -1529,21 +1768,11 @@ impl MonitorManager {
     }
 
     pub async fn get_results(&self, duration_ms: u16) -> HashMap<String, MonitorResult> {
-        let tasks: Vec<Arc<MonitorTask>> = self
-            .tasks
-            .lock()
-            .unwrap()
-            .values()
-            .cloned()
-            .collect();
+        let tasks: Vec<Arc<MonitorTask>> = self.tasks.lock().unwrap().values().cloned().collect();
         let now = now_ms();
         let mut results = HashMap::new();
         for task in tasks {
-            let (mut result, ok) = task
-                .history
-                .lock()
-                .unwrap()
-                .result(duration_ms as i64, now);
+            let (mut result, ok) = task.history.lock().unwrap().result(duration_ms as i64, now);
             if !ok {
                 continue;
             }
@@ -1618,15 +1847,57 @@ mod tests {
     }
 
     #[test]
+    fn http_status_spec() {
+        assert!(http_status_accepted("", 200));
+        assert!(http_status_accepted("", 302));
+        assert!(!http_status_accepted("", 404));
+        assert!(http_status_accepted("200-299,401", 204));
+        assert!(http_status_accepted("200-299,401", 401));
+        assert!(!http_status_accepted("200-299,401", 404));
+        assert!(http_status_accepted(" 200 - 299 , 401 ", 401));
+        assert!(!http_status_accepted("bogus", 200));
+        assert!(!http_status_accepted("299-200", 250));
+        assert!(http_status_accepted("404", 404));
+    }
+
+    #[test]
+    fn ip_version_filtering() {
+        let v4: IpAddr = "192.0.2.1".parse().unwrap();
+        let v6: IpAddr = "2001:db8::1".parse().unwrap();
+        assert_eq!(
+            filter_ips(vec![v6, v4], IP_VERSION_4, "example.com").unwrap(),
+            vec![v4]
+        );
+        assert_eq!(
+            filter_ips(vec![v4], IP_VERSION_6, "example.com").unwrap_err(),
+            "no IPv6 address for example.com"
+        );
+        assert_eq!(
+            filter_ips(vec![], IP_VERSION_AUTO, "example.com").unwrap_err(),
+            "no address found for example.com"
+        );
+        assert!(valid_ip_version(0));
+        assert!(valid_ip_version(4));
+        assert!(valid_ip_version(6));
+        assert!(!valid_ip_version(5));
+        assert_eq!(split_zone("fe80::1%eth0"), ("fe80::1", Some("eth0")));
+        assert_eq!(split_zone("example.com"), ("example.com", None));
+    }
+
+    #[test]
+    fn icmp_permission_detection() {
+        assert!(icmp_sockets_denied(libc::EPERM, libc::EACCES));
+        assert!(!icmp_sockets_denied(libc::EPERM, libc::EPROTONOSUPPORT));
+        assert!(!icmp_sockets_denied(0, libc::EPERM));
+    }
+
+    #[test]
     fn ping_output_parser() {
         assert_eq!(
             parse_ping_response("rtt min/avg/max = 0.123 ms").unwrap(),
             123
         );
-        assert_eq!(
-            parse_ping_response("time<1ms").unwrap(),
-            1000
-        );
+        assert_eq!(parse_ping_response("time<1ms").unwrap(), 1000);
         assert!(parse_ping_response("no rtt").is_err());
     }
 

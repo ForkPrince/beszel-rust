@@ -1027,6 +1027,7 @@ pub struct PackageUpdate {
     pub current: String,
     pub available: String,
     pub security: bool,
+    pub phased: bool,
 }
 
 impl PackageUpdate {
@@ -1036,6 +1037,9 @@ impl PackageUpdate {
         p.push((2, text(&self.available)));
         if self.security {
             p.push((3, boolv(true)));
+        }
+        if self.phased {
+            p.push((4, boolv(true)));
         }
         map(p)
     }
@@ -1265,6 +1269,8 @@ pub struct MonitorConfig {
     pub interval: u16,
     pub server: String,
     pub skip_tls_verify: bool,
+    pub ip_version: u8,
+    pub status_codes: String,
 }
 
 impl MonitorConfig {
@@ -1277,6 +1283,8 @@ impl MonitorConfig {
             interval: get_u64(value, 4).unwrap_or(0) as u16,
             server: get_text(value, 5).unwrap_or_default(),
             skip_tls_verify: get_bool(value, 6).unwrap_or(false),
+            ip_version: get_u64(value, 7).unwrap_or(0) as u8,
+            status_codes: get_text(value, 8).unwrap_or_default(),
         }
     }
 }

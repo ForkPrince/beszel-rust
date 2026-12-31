@@ -13,8 +13,7 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-const DEFAULT_BASE_URL: &str =
-    "https://github.com/ForkPrince/beszel-rust/releases/download/latest";
+const DEFAULT_BASE_URL: &str = "https://github.com/ForkPrince/beszel-rust/releases/download/latest";
 
 /// Release asset name for this architecture, matching the CI matrix.
 pub fn asset_name() -> Option<&'static str> {
@@ -95,6 +94,50 @@ async fn fetch(client: &reqwest::Client, url: &str) -> Result<Vec<u8>, String> {
         .map_err(|e| format!("download failed: {e}"))
 }
 
+fn command_exists(name: &str) -> bool {
+    std::env::var_os("PATH")
+        .map(|paths| std::env::split_paths(&paths).any(|dir| dir.join(name).is_file()))
+        .unwrap_or(false)
+}
+
+fn entware_detected() -> bool {
+    !command_exists("systemctl")
+        && !command_exists("rc-service")
+        && !command_exists("procd")
+        && Path::new("/opt/etc/init.d/rc.func").exists()
+        && Path::new("/opt/etc/init.d/S99beszel-agent").exists()
+}
+
+fn has_other_pid(pidof_output: &str, self_pid: u32) -> bool {
+    pidof_output
+        .split_whitespace()
+        .any(|pid| pid != self_pid.to_string())
+}
+
+fn restart_entware() -> bool {
+    let output = std::process::Command::new("pidof")
+        .arg("beszel-agent")
+        .output();
+    let pids = match output {
+        Ok(output) => String::from_utf8_lossy(&output.stdout).to_string(),
+        Err(_) => return false,
+    };
+    if !has_other_pid(&pids, std::process::id()) {
+        return true;
+    }
+    println!("Restarting beszel-agent via Entware…");
+    std::process::Command::new("/bin/sh")
+        .args([
+            "-c",
+            "sleep 2; /opt/etc/init.d/S99beszel-agent restart >/dev/null 2>&1 || logger -t beszel-agent 'Restart after update failed'",
+        ])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .is_ok()
+}
+
 fn restart_service() {
     // Only restart a service that is actually running, like upstream.
     let run = |cmd: &str, args: &[&str]| {
@@ -106,7 +149,13 @@ fn restart_service() {
             .map(|s| s.success())
             .unwrap_or(false)
     };
-    if run("systemctl", &["is-active", "beszel-agent.service"]) {
+    if entware_detected() {
+        if restart_entware() {
+            println!("Service restarted successfully");
+        } else {
+            eprintln!("Warning: failed to restart service. Please restart it manually.");
+        }
+    } else if run("systemctl", &["is-active", "beszel-agent.service"]) {
         println!("Restarting beszel-agent.service via systemd…");
         if run("systemctl", &["restart", "beszel-agent.service"]) {
             println!("Service restarted successfully");
@@ -198,12 +247,14 @@ pub async fn update(use_mirror: bool) -> Result<bool, String> {
     result?;
 
     // Best-effort ownership/SELinux fixups, mirroring upstream.
-    let _ = std::process::Command::new("chown")
-        .arg("beszel:beszel")
-        .arg(&exe)
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status();
+    if !entware_detected() {
+        let _ = std::process::Command::new("chown")
+            .arg("beszel:beszel")
+            .arg(&exe)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
+    }
     let _ = std::process::Command::new("restorecon")
         .arg(&exe)
         .stdout(std::process::Stdio::null())
@@ -231,6 +282,13 @@ mod tests {
             "def456"
         );
         assert!(checksum_for(text, "beszel-agent-linux-riscv64").is_none());
+    }
+
+    #[test]
+    fn entware_pid_detection() {
+        assert!(has_other_pid("123 456", 123));
+        assert!(!has_other_pid("123", 123));
+        assert!(!has_other_pid("", 123));
     }
 
     #[test]
