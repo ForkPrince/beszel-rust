@@ -1,7 +1,9 @@
 use crate::config::{get_env, round_two};
 use crate::monitoring::run_command;
 use crate::wire::SystemdService;
-use serde_json::{Map, Value};
+#[cfg(any(target_os = "linux", test))]
+use serde_json::Map;
+use serde_json::Value;
 use std::collections::HashMap;
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -72,6 +74,25 @@ pub fn unescape_name(name: &str) -> String {
     String::from_utf8_lossy(&out).to_string()
 }
 
+/// Logical CPUs usable by this process, like Go's runtime.NumCPU.
+/// available_parallelism is cgroup-quota aware, which would inflate
+/// systemd CPU percentages inside a quota-limited container.
+fn logical_cpus() -> u64 {
+    #[cfg(target_os = "linux")]
+    unsafe {
+        let mut set: libc::cpu_set_t = std::mem::zeroed();
+        if libc::sched_getaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &mut set) == 0 {
+            let count = libc::CPU_COUNT(&set);
+            if count > 0 {
+                return count as u64;
+            }
+        }
+    }
+    std::thread::available_parallelism()
+        .map(|n| n.get() as u64)
+        .unwrap_or(1)
+}
+
 #[derive(Clone, Debug)]
 struct PrevService {
     cpu_nsec: u64,
@@ -99,16 +120,11 @@ impl SystemdManager {
         if !is_available() {
             return None;
         }
-        // Confirm systemd is actually responding.
-        if run_command(
-            "systemctl",
-            &["show", "--property=Version", "--value"],
-            Duration::from_secs(2),
-        )
-        .await
-        .map(|(out, _, ok)| !ok || out.trim().is_empty())
-        .unwrap_or(true)
-        {
+        // Confirm systemd is on the bus (dbus may exist without it,
+        // e.g. runit/OpenRC), like Go's GetManagerProperty("Version").
+        let probe = tokio::task::spawn_blocking(probe_systemd).await;
+        if !matches!(probe, Ok(Ok(()))) {
+            log::debug!("systemd not available on dbus: {probe:?}");
             return None;
         }
         let logs_enabled = if get_env("SKIP_SYSTEMD_LOGS")
@@ -155,156 +171,80 @@ impl SystemdManager {
 
     pub async fn collect(&mut self) -> Vec<SystemdService> {
         let patterns = service_patterns();
-        let args = vec![
-            "list-units",
-            "--all",
-            "--plain",
-            "--no-legend",
-            "--no-pager",
-            "--type=service,timer",
-        ];
-        let Ok((out, _, ok)) = run_command("systemctl", &args, Duration::from_secs(4)).await else {
-            return Vec::new();
+        let units = match tokio::task::spawn_blocking(move || collect_units(&patterns)).await {
+            Ok(Ok(units)) => units,
+            Ok(Err(err)) => {
+                log::error!("error listing systemd service units: {err}");
+                return Vec::new();
+            }
+            Err(err) => {
+                log::error!("error listing systemd service units: {err}");
+                return Vec::new();
+            }
         };
-        if !ok {
-            return Vec::new();
-        }
-        let mut current = std::collections::HashSet::new();
-        let mut names = Vec::new();
-        for line in out.lines() {
-            let mut fields = line.split_whitespace();
-            let Some(unit) = fields.next() else { continue };
-            if !unit.contains('.') {
-                continue;
-            }
-            if !patterns
-                .iter()
-                .any(|p| crate::monitoring::wildcard_match(p, unit))
-            {
-                continue;
-            }
-            let load = fields.next().unwrap_or("");
-            if load != "loaded" {
-                continue;
-            }
-            let active = fields.next().unwrap_or("");
-            let sub = fields.next().unwrap_or("");
-            names.push((unit.to_string(), active.to_string(), sub.to_string()));
-        }
-        if names.is_empty() {
-            // Also include loaded inactive services, which list-units --all shows,
-            // but fall back to list-unit-files when needed.
-            return Vec::new();
-        }
-        let unit_list: Vec<String> = names.iter().map(|(u, _, _)| u.clone()).collect();
-        // --timestamp=unix renders ActiveEnterTimestamp as @<seconds>;
-        // without it the human-readable date never parses and every
-        // unit looks like it has never been active.
-        let mut cmd_args: Vec<&str> = vec![
-            "show",
-            "--no-pager",
-            "--timestamp=unix",
-            "--property=Id,ActiveState,SubState,ActiveEnterTimestamp,MemoryCurrent,MemoryPeak,CPUUsageNSec",
-        ];
-        for u in &unit_list {
-            cmd_args.push(u);
-        }
-        let props = run_command("systemctl", &cmd_args, Duration::from_secs(5))
-            .await
-            .map(|(o, _, _)| parse_show_blocks(&o))
-            .unwrap_or_default();
         let now = Instant::now();
+        let mut current = std::collections::HashSet::new();
         let mut services = Vec::new();
-        for (unit, fallback_active, fallback_sub) in names {
-            let block = props.get(&unit).cloned().unwrap_or_default();
-            let active = block.get("ActiveState").cloned().unwrap_or(fallback_active);
-            let sub = block.get("SubState").cloned().unwrap_or(fallback_sub);
-            // Skip units that have never been active unless failed.
-            if active != "failed" {
-                let entered = block
-                    .get("ActiveEnterTimestamp")
-                    .map(|v| v.trim())
-                    .unwrap_or("");
-                let has_active = entered
-                    .trim_start_matches('@')
-                    .parse::<u64>()
-                    .map(|v| v != 0 && v != u64::MAX)
-                    .unwrap_or(false);
-                if !has_active {
-                    if active == "inactive" {
-                        self.cache.remove(&unit);
-                        self.prev.remove(&unit);
-                    }
+        for unit in units {
+            current.insert(unit.name.clone());
+            let update = match unit.action {
+                UnitAction::Keep => continue,
+                UnitAction::Remove => {
+                    self.cache.remove(&unit.name);
+                    self.prev.remove(&unit.name);
                     continue;
                 }
-            }
-            let state = match active.as_str() {
-                "active" => 0,
-                "inactive" => 1,
-                "failed" => 2,
-                "activating" => 3,
-                "deactivating" => 4,
-                "reloading" => 5,
-                _ => 1,
+                UnitAction::Update(update) => update,
             };
-            let sub_state = parse_sub_state(&sub);
-            let is_timer = unit.ends_with(".timer");
-            let parse_mem = |key: &str| -> u64 {
-                block
-                    .get(key)
-                    .and_then(|v| v.parse::<u64>().ok())
-                    .filter(|v| *v != u64::MAX)
-                    .unwrap_or(0)
-            };
-            let mem = if is_timer {
-                0
-            } else {
-                parse_mem("MemoryCurrent")
-            };
-            let mem_peak_raw = if is_timer { 0 } else { parse_mem("MemoryPeak") };
-            let mem_peak = mem_peak_raw.max(mem);
-            let cpu_ns = if is_timer {
-                0
-            } else {
-                parse_mem("CPUUsageNSec")
-            };
-            let prev = self.prev.get(&unit).cloned();
-            let mut cpu = 0.0;
-            if let Some(p) = &prev {
-                if let Some(at) = p.at {
-                    let elapsed = now.duration_since(at).as_nanos() as u64;
-                    if elapsed > 0 && cpu_ns >= p.cpu_nsec {
-                        let cores = std::thread::available_parallelism()
-                            .map(|n| n.get() as u64)
-                            .unwrap_or(1);
-                        cpu = round_two(
-                            (cpu_ns - p.cpu_nsec) as f64 / (elapsed * cores) as f64 * 100.0,
-                        );
-                    }
-                }
-            }
-            self.prev.insert(
-                unit.clone(),
-                PrevService {
-                    cpu_nsec: cpu_ns,
-                    at: Some(now),
-                },
+            // TrimSuffix once: foo.service.service -> foo.service.
+            let short_name = unescape_name(
+                unit.name.strip_suffix(".service").unwrap_or(&unit.name),
             );
-            let short_name = unescape_name(unit.trim_end_matches(".service"));
             let entry = self
                 .cache
-                .entry(unit.clone())
+                .entry(unit.name.clone())
                 .or_insert_with(|| SystemdService {
                     name: short_name,
                     ..Default::default()
                 });
-            entry.state = state;
-            entry.sub = sub_state;
-            entry.cpu = cpu;
-            entry.mem = mem;
-            entry.mem_peak = entry.mem_peak.max(mem_peak);
-            entry.cpu_peak = entry.cpu_peak.max(cpu);
-            current.insert(unit.clone());
+            entry.state = parse_state(&unit.active);
+            entry.sub = parse_sub_state(&unit.sub);
+            if !unit.name.ends_with(".timer") {
+                // Timers have no processes; Go leaves cpu/mem untouched.
+                let mem_peak = update
+                    .mem_peak
+                    .unwrap_or(entry.mem_peak)
+                    .max(update.mem);
+                entry.mem = update.mem;
+                entry.mem_peak = entry.mem_peak.max(mem_peak);
+                let prev = self.prev.get(&unit.name).cloned();
+                let mut cpu = entry.cpu;
+                match prev {
+                    None => cpu = 0.0,
+                    Some(p) if update.cpu_ns < p.cpu_nsec => cpu = 0.0,
+                    Some(p) => {
+                        if let Some(at) = p.at {
+                            let elapsed = now.duration_since(at).as_nanos() as u64;
+                            if elapsed > 0 {
+                                cpu = round_two(
+                                    (update.cpu_ns - p.cpu_nsec) as f64
+                                        / (elapsed * logical_cpus()) as f64
+                                        * 100.0,
+                                );
+                            }
+                        }
+                    }
+                }
+                entry.cpu = cpu;
+                entry.cpu_peak = entry.cpu_peak.max(cpu);
+                self.prev.insert(
+                    unit.name.clone(),
+                    PrevService {
+                        cpu_nsec: update.cpu_ns,
+                        at: Some(now),
+                    },
+                );
+            }
             services.push(entry.clone());
         }
         self.cache.retain(|k, _| current.contains(k));
@@ -315,92 +255,27 @@ impl SystemdManager {
 
     pub async fn details(&self, service_name: &str) -> Result<Value, String> {
         let unit = unit_name(service_name);
-        let is_timer = unit.ends_with(".timer");
-        let mut property_arg = "--property=Id,Description,LoadState,ActiveState,SubState,UnitFileState,UnitFilePreset,FragmentPath,Documentation,Wants,Requires,RequiredBy,After,Before,Conflicts,ActiveEnterTimestamp,ActiveExitTimestamp,InactiveEnterTimestamp,InactiveExitTimestamp,MainPID,ExecMainPID,TasksCurrent,TasksMax,MemoryCurrent,MemoryPeak,MemoryLimit,CPUUsageNSec,NRestarts,ExecMainStartTimestamp,Result".to_string();
-        if is_timer {
-            property_arg.push_str(",Unit,TimersCalendar,TimersMonotonic,LastTriggerUSec,LastTriggerUSecMonotonic,NextElapseUSecRealtime,NextElapseUSecMonotonic");
-        }
-        let output = run_command(
-            "systemctl",
-            &[
-                "show",
-                &unit,
-                "--no-pager",
-                "--timestamp=unix",
-                &property_arg,
-            ],
-            Duration::from_millis(3000),
-        )
-        .await
-        .map_err(|e| e.to_string())?;
-        if !output.2 && output.0.trim().is_empty() {
-            return Err(output.1.trim().to_string());
-        }
-        let mut props: HashMap<String, Vec<String>> = HashMap::new();
-        for line in output.0.lines() {
-            let Some((k, v)) = line.split_once('=') else {
-                continue;
-            };
-            props
-                .entry(k.to_string())
-                .or_default()
-                .push(v.trim().to_string());
-        }
-        let mut map = Map::new();
-        for (k, values) in &props {
-            if is_timer && TIMER_RAW_KEYS.contains(&k.as_str()) {
-                continue;
-            }
-            let key = if k == "ExecMainStartTimestamp" {
-                "ExecMainStartTimestampRealtime"
-            } else {
-                k.as_str()
-            };
-            map.insert(key.to_string(), detail_value(k, &values[0]));
-        }
-        if is_timer {
-            add_timer_details(&mut map, &props, unix_now_usec(), monotonic_now_usec());
-            if let Some(job) = props
-                .get("Unit")
-                .and_then(|v| v.first())
-                .filter(|job| job.ends_with(".service"))
-            {
-                if let Ok(job_output) = run_command(
-                    "systemctl",
-                    &[
-                        "show",
-                        job,
-                        "--no-pager",
-                        "--timestamp=unix",
-                        "--property=SubState,Result,ExecMainStatus,InactiveExitTimestampMonotonic,InactiveEnterTimestampMonotonic,ActiveEnterTimestampMonotonic",
-                    ],
-                    Duration::from_millis(3000),
-                )
-                .await
-                {
-                    if job_output.2 || !job_output.0.trim().is_empty() {
-                        let job_props: HashMap<String, String> = job_output
-                            .0
-                            .lines()
-                            .filter_map(|line| line.split_once('='))
-                            .map(|(k, v)| (k.to_string(), v.trim().to_string()))
-                            .collect();
-                        add_timer_job_details(&mut map, &job_props);
-                    }
-                }
-            }
-        }
-        Ok(Value::Object(map))
+        tokio::task::spawn_blocking(move || service_details(&unit))
+            .await
+            .map_err(|e| e.to_string())?
     }
 
     pub async fn logs(&self, service_name: &str) -> Result<String, String> {
         if !self.logs_enabled {
             return Err("systemd logs disabled".to_string());
         }
+        // Only monitored units, matched by unit name or unescaped
+        // service name; journalctl gets the real unit name.
         let unit = unit_name(service_name);
-        if !self.cache.contains_key(&unit) && !self.cache.values().any(|s| s.name == service_name) {
+        let unit = if self.cache.contains_key(&unit) {
+            unit
+        } else if let Some((unit, _)) =
+            self.cache.iter().find(|(_, s)| s.name == service_name)
+        {
+            unit.clone()
+        } else {
             return Err(format!("service {service_name:?} is not monitored"));
-        }
+        };
         let (out, err, ok) = run_command(
             "journalctl",
             &[
@@ -427,16 +302,17 @@ impl SystemdManager {
     }
 }
 
-const TIMER_RAW_KEYS: [&str; 8] = [
-    "Unit",
-    "TimersCalendar",
-    "TimersMonotonic",
-    "LastTriggerUSec",
-    "LastTriggerUSecMonotonic",
-    "NextElapseUSecRealtime",
-    "NextElapseUSecMonotonic",
-    "Result",
-];
+fn parse_state(active: &str) -> u8 {
+    match active {
+        "active" => 0,
+        "inactive" => 1,
+        "failed" => 2,
+        "activating" => 3,
+        "deactivating" => 4,
+        "reloading" => 5,
+        _ => 1,
+    }
+}
 
 fn parse_sub_state(sub: &str) -> u8 {
     match sub {
@@ -450,45 +326,301 @@ fn parse_sub_state(sub: &str) -> u8 {
     }
 }
 
-fn detail_value(k: &str, v: &str) -> Value {
-    const ARRAY_KEYS: [&str; 7] = [
-        "Documentation",
-        "Wants",
-        "Requires",
-        "RequiredBy",
-        "After",
-        "Before",
-        "Conflicts",
-    ];
-    if v.is_empty() && k.contains("Timestamp") {
-        Value::Number(0.into())
-    } else if v == "[not set]" || v == "infinity" {
-        Value::Null
-    } else if let Some(secs) = v.strip_prefix('@') {
-        secs.parse::<u64>()
-            .map(|s| Value::Number((s * 1_000_000).into()))
-            .unwrap_or_else(|_| Value::String(v.to_string()))
-    } else if ARRAY_KEYS.contains(&k) {
-        Value::Array(
-            v.split_whitespace()
-                .map(|item| Value::String(item.to_string()))
-                .collect(),
-        )
-    } else if let Ok(n) = v.parse::<u64>() {
-        if n == u64::MAX {
-            Value::Null
-        } else {
-            Value::Number(n.into())
+struct RawUpdate {
+    mem: u64,
+    mem_peak: Option<u64>,
+    cpu_ns: u64,
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+enum UnitAction {
+    Update(RawUpdate),
+    /// Listed but never active (or property read failed): retain any
+    /// prior entry untouched, e.g. an activating unit, so its state
+    /// and the failed count don't drop mid-run.
+    Keep,
+    /// Never active and inactive again: drop any prior entry.
+    Remove,
+}
+
+struct RawUnit {
+    name: String,
+    active: String,
+    sub: String,
+    action: UnitAction,
+}
+
+#[cfg(target_os = "linux")]
+mod dbus_impl {
+    use super::*;
+    use crate::monitoring::dbus::{Connection, Value as DbusValue};
+
+    const DEST: &str = "org.freedesktop.systemd1";
+    const MANAGER_PATH: &str = "/org/freedesktop/systemd1";
+    const MANAGER_IFACE: &str = "org.freedesktop.systemd1.Manager";
+    const UNIT_IFACE: &str = "org.freedesktop.systemd1.Unit";
+    const SERVICE_IFACE: &str = "org.freedesktop.systemd1.Service";
+    const TIMER_IFACE: &str = "org.freedesktop.systemd1.Timer";
+    const PROPS_IFACE: &str = "org.freedesktop.DBus.Properties";
+
+    fn get_property(
+        conn: &mut Connection,
+        path: &str,
+        iface: &str,
+        name: &str,
+    ) -> Result<DbusValue, String> {
+        let values = conn.call(
+            DEST,
+            path,
+            PROPS_IFACE,
+            "Get",
+            "ss",
+            &[DbusValue::Str(iface.into()), DbusValue::Str(name.into())],
+        )?;
+        values
+            .into_iter()
+            .next()
+            .map(|v| v.unwrap_variant().clone())
+            .ok_or_else(|| format!("empty reply reading {name}"))
+    }
+
+    fn get_all(
+        conn: &mut Connection,
+        path: &str,
+        iface: &str,
+    ) -> Result<Vec<(String, DbusValue)>, String> {
+        let values = conn.call(
+            DEST,
+            path,
+            PROPS_IFACE,
+            "GetAll",
+            "s",
+            &[DbusValue::Str(iface.into())],
+        )?;
+        match values.into_iter().next() {
+            Some(DbusValue::Dict(pairs)) => Ok(pairs
+                .into_iter()
+                .filter_map(|(k, v)| {
+                    k.as_str()
+                        .map(|k| (k.to_string(), v.unwrap_variant().clone()))
+                })
+                .collect()),
+            _ => Err(format!("unexpected GetAll reply for {iface}")),
         }
-    } else if v == "yes" {
-        Value::Bool(true)
-    } else if v == "no" {
-        Value::Bool(false)
-    } else {
-        Value::String(v.to_string())
+    }
+
+    fn unit_path(conn: &mut Connection, unit: &str) -> Result<String, String> {
+        let values = conn.call(
+            DEST,
+            MANAGER_PATH,
+            MANAGER_IFACE,
+            "GetUnit",
+            "s",
+            &[DbusValue::Str(unit.into())],
+        )?;
+        values
+            .first()
+            .and_then(DbusValue::as_str)
+            .map(str::to_string)
+            .ok_or_else(|| format!("no object path for {unit}"))
+    }
+
+    pub fn probe() -> Result<(), String> {
+        let mut conn = Connection::system(Duration::from_secs(5))?;
+        get_property(&mut conn, MANAGER_PATH, MANAGER_IFACE, "Version")?;
+        Ok(())
+    }
+
+    pub fn collect(patterns: &[String]) -> Result<Vec<RawUnit>, String> {
+        let mut conn = Connection::system(Duration::from_secs(30))?;
+        let values = conn.call(
+            DEST,
+            MANAGER_PATH,
+            MANAGER_IFACE,
+            "ListUnitsByPatterns",
+            "asas",
+            &[
+                DbusValue::Array(vec![DbusValue::Str("loaded".into())]),
+                DbusValue::Array(
+                    patterns
+                        .iter()
+                        .map(|p| DbusValue::Str(p.clone()))
+                        .collect(),
+                ),
+            ],
+        )?;
+        let units = match values.into_iter().next() {
+            Some(DbusValue::Array(units)) => units,
+            _ => return Err("unexpected ListUnitsByPatterns reply".into()),
+        };
+        let mut result = Vec::with_capacity(units.len());
+        for unit in units {
+            let DbusValue::Struct(fields) = unit else {
+                continue;
+            };
+            let field = |i: usize| fields.get(i).and_then(DbusValue::as_str).unwrap_or("");
+            let (name, active, sub, path) = (field(0), field(3), field(4), field(6));
+            if name.is_empty() || path.is_empty() {
+                continue;
+            }
+            let action = unit_action(&mut conn, name, active, path);
+            result.push(RawUnit {
+                name: name.to_string(),
+                active: active.to_string(),
+                sub: sub.to_string(),
+                action,
+            });
+        }
+        Ok(result)
+    }
+
+    fn unit_action(
+        conn: &mut Connection,
+        name: &str,
+        active: &str,
+        path: &str,
+    ) -> UnitAction {
+        // Failed units are kept without an active time: a oneshot that
+        // fails while starting never becomes active.
+        if active != "failed" {
+            match get_property(conn, path, UNIT_IFACE, "ActiveEnterTimestamp") {
+                Ok(value) => {
+                    let ts = value.as_u64().unwrap_or(0);
+                    if ts == 0 || ts == u64::MAX {
+                        return if active == "inactive" {
+                            UnitAction::Remove
+                        } else {
+                            UnitAction::Keep
+                        };
+                    }
+                }
+                Err(_) => return UnitAction::Keep,
+            }
+        }
+        if name.ends_with(".timer") {
+            return UnitAction::Update(RawUpdate {
+                mem: 0,
+                mem_peak: None,
+                cpu_ns: 0,
+            });
+        }
+        let read_u64 = |conn: &mut Connection, prop: &str| -> Option<u64> {
+            get_property(conn, path, SERVICE_IFACE, prop)
+                .ok()
+                .and_then(|v| v.as_u64())
+                .filter(|v| *v != u64::MAX)
+        };
+        UnitAction::Update(RawUpdate {
+            mem: read_u64(conn, "MemoryCurrent").unwrap_or(0),
+            mem_peak: read_u64(conn, "MemoryPeak"),
+            // CPUUsageNSec keeps MaxUint64 as-is, like Go.
+            cpu_ns: get_property(conn, path, SERVICE_IFACE, "CPUUsageNSec")
+                .ok()
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0),
+        })
+    }
+
+    pub fn details(unit: &str) -> Result<Value, String> {
+        let mut conn = Connection::system(Duration::from_secs(10))?;
+        let path = unit_path(&mut conn, unit)?;
+        // All Unit properties with native types, like Go.
+        let mut map = Map::new();
+        for (key, value) in get_all(&mut conn, &path, UNIT_IFACE)? {
+            map.insert(key, value.to_json());
+        }
+        if unit.ends_with(".timer") {
+            let timer_props: HashMap<String, DbusValue> =
+                get_all(&mut conn, &path, TIMER_IFACE)?.into_iter().collect();
+            add_timer_details(
+                &mut map,
+                &timer_props,
+                unix_now_usec(),
+                monotonic_now_usec(),
+            );
+            // The timer's own result doesn't say whether the service
+            // it starts succeeded.
+            if let Some(job) = timer_props
+                .get("Unit")
+                .and_then(DbusValue::as_str)
+                .filter(|job| job.ends_with(".service"))
+                .map(str::to_string)
+            {
+                if let Ok(job_path) = unit_path(&mut conn, &job) {
+                    if let Ok(job_props) = get_all(&mut conn, &job_path, UNIT_IFACE) {
+                        let mut job_props: HashMap<String, DbusValue> =
+                            job_props.into_iter().collect();
+                        for prop in ["Result", "ExecMainStatus"] {
+                            if let Ok(value) =
+                                get_property(&mut conn, &job_path, SERVICE_IFACE, prop)
+                            {
+                                job_props.insert(prop.into(), value);
+                            }
+                        }
+                        add_timer_job_details(&mut map, &job_props);
+                    }
+                }
+            }
+            return Ok(Value::Object(map));
+        }
+        let service_props: HashMap<String, DbusValue> = get_all(&mut conn, &path, SERVICE_IFACE)
+            .unwrap_or_default()
+            .into_iter()
+            .collect();
+        for prop in [
+            "MainPID",
+            "ExecMainPID",
+            "TasksCurrent",
+            "TasksMax",
+            "MemoryCurrent",
+            "MemoryPeak",
+            "MemoryLimit",
+            "CPUUsageNSec",
+            "NRestarts",
+            "ExecMainStartTimestampRealtime",
+            "Result",
+        ] {
+            if let Some(value) = service_props.get(prop) {
+                // MaxUint64 means unlimited; null for the frontend.
+                if value.as_u64() == Some(u64::MAX) {
+                    map.insert(prop.into(), Value::Null);
+                } else {
+                    map.insert(prop.into(), value.to_json());
+                }
+            }
+        }
+        Ok(Value::Object(map))
     }
 }
 
+fn probe_systemd() -> Result<(), String> {
+    #[cfg(target_os = "linux")]
+    return dbus_impl::probe();
+    #[cfg(not(target_os = "linux"))]
+    Err("systemd is Linux-only".into())
+}
+
+fn collect_units(patterns: &[String]) -> Result<Vec<RawUnit>, String> {
+    #[cfg(target_os = "linux")]
+    return dbus_impl::collect(patterns);
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = patterns;
+        Err("systemd is Linux-only".into())
+    }
+}
+
+fn service_details(unit: &str) -> Result<Value, String> {
+    #[cfg(target_os = "linux")]
+    return dbus_impl::details(unit);
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = unit;
+        Err("systemd is Linux-only".into())
+    }
+}
+
+#[cfg(target_os = "linux")]
 fn unix_now_usec() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -496,74 +628,36 @@ fn unix_now_usec() -> i64 {
         .unwrap_or(0)
 }
 
+#[cfg(target_os = "linux")]
 fn monotonic_now_usec() -> i64 {
-    #[cfg(windows)]
-    {
-        return unix_now_usec();
-    }
-    #[cfg(not(windows))]
-    {
     let mut ts: libc::timespec = unsafe { std::mem::zeroed() };
     if unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) } != 0 {
         return 0;
     }
     ts.tv_sec as i64 * 1_000_000 + ts.tv_nsec as i64 / 1_000
-    }
 }
 
-fn parse_systemd_span(value: &str) -> Option<u64> {
-    let value = value.trim();
-    if value.is_empty() || value == "infinity" {
-        return None;
-    }
-    if let Ok(usec) = value.parse::<u64>() {
-        return Some(usec);
-    }
-    let mut total: u128 = 0;
-    for token in value.split_whitespace() {
-        let split = token
-            .find(|c: char| c.is_ascii_alphabetic() || c == 'µ')
-            .unwrap_or(token.len());
-        let (number, unit) = token.split_at(split);
-        let amount: f64 = number.parse().ok()?;
-        if amount < 0.0 {
-            return None;
-        }
-        let factor: u128 = match unit {
-            "us" | "µs" | "μs" => 1,
-            "ms" => 1_000,
-            "s" | "sec" | "second" | "seconds" => 1_000_000,
-            "min" | "minute" | "minutes" => 60_000_000,
-            "h" | "hr" | "hour" | "hours" => 3_600_000_000,
-            "d" | "day" | "days" => 86_400_000_000,
-            "w" | "week" | "weeks" => 604_800_000_000,
-            "M" | "month" | "months" => 2_629_746_000_000,
-            "y" | "year" | "years" => 31_556_952_000_000,
-            _ => return None,
-        };
-        total += (amount * factor as f64).round() as u128;
-    }
-    u64::try_from(total).ok()
-}
-
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 fn format_timer_span(usec: u64) -> String {
-    if usec == 0 {
-        return "0s".to_string();
-    }
+    // Go: time.Duration string with trailing zero units trimmed.
+    let total_ms = usec / 1_000;
     if usec < 1_000_000 {
+        if usec == 0 {
+            return "0s".into();
+        }
         if usec % 1_000 == 0 {
-            return format!("{}ms", usec / 1_000);
+            return format!("{total_ms}ms");
         }
         return format!("{usec}µs");
     }
-    let total_secs = usec as f64 / 1_000_000.0;
-    let hours = (total_secs / 3600.0).floor() as u64;
-    let minutes = ((total_secs - hours as f64 * 3600.0) / 60.0).floor() as u64;
-    let secs = total_secs - hours as f64 * 3600.0 - minutes as f64 * 60.0;
-    let secs_str = if secs.fract() == 0.0 {
-        format!("{}", secs as u64)
+    let secs = usec as f64 / 1_000_000.0;
+    let hours = (secs / 3600.0).floor() as u64;
+    let minutes = ((secs - hours as f64 * 3600.0) / 60.0).floor() as u64;
+    let rem = secs - hours as f64 * 3600.0 - minutes as f64 * 60.0;
+    let rem_str = if rem.fract() == 0.0 {
+        format!("{}", rem as u64)
     } else {
-        format!("{secs:.6}")
+        format!("{rem:.6}")
             .trim_end_matches('0')
             .trim_end_matches('.')
             .to_string()
@@ -575,7 +669,7 @@ fn format_timer_span(usec: u64) -> String {
     if hours > 0 || minutes > 0 {
         span.push_str(&format!("{minutes}m"));
     }
-    span.push_str(&format!("{secs_str}s"));
+    span.push_str(&format!("{rem_str}s"));
     if let Some(stripped) = span.strip_suffix("m0s") {
         span = format!("{stripped}m");
     }
@@ -585,32 +679,47 @@ fn format_timer_span(usec: u64) -> String {
     span
 }
 
-fn timer_trigger(value: &str) -> Option<(&str, &str)> {
-    let inner = value.trim().strip_prefix('{')?.strip_suffix('}')?;
-    let setting = inner.split(';').next()?.trim();
-    setting.split_once('=')
+#[cfg(target_os = "linux")]
+fn timer_usec(value: Option<&crate::monitoring::dbus::Value>) -> Option<i64> {
+    let usec = value?.as_u64()?;
+    if usec == 0 || usec > i64::MAX as u64 {
+        return None;
+    }
+    Some(usec as i64)
 }
 
-fn timer_schedule(props: &HashMap<String, Vec<String>>) -> Vec<String> {
+#[cfg(target_os = "linux")]
+fn timer_schedule(props: &HashMap<String, crate::monitoring::dbus::Value>) -> Vec<String> {
+    use crate::monitoring::dbus::Value as DbusValue;
     let mut schedule = Vec::new();
-    if let Some(calendar) = props.get("TimersCalendar") {
-        for trigger in calendar {
-            if let Some((setting, value)) = timer_trigger(trigger) {
-                schedule.push(format!("{setting}={value}"));
+    if let Some(DbusValue::Array(triggers)) = props.get("TimersCalendar") {
+        for trigger in triggers {
+            if let DbusValue::Struct(fields) = trigger {
+                if fields.len() > 1 {
+                    schedule.push(format!(
+                        "{}={}",
+                        fields[0].as_str().unwrap_or_default(),
+                        fields[1].as_str().unwrap_or_default()
+                    ));
+                }
             }
         }
     }
-    if let Some(monotonic) = props.get("TimersMonotonic") {
-        for trigger in monotonic {
-            let Some((setting, value)) = timer_trigger(trigger) else {
+    if let Some(DbusValue::Array(triggers)) = props.get("TimersMonotonic") {
+        for trigger in triggers {
+            let DbusValue::Struct(fields) = trigger else {
                 continue;
             };
-            let Some(usec) = parse_systemd_span(value) else {
-                continue;
-            };
-            if usec > (i64::MAX / 1000) as u64 {
+            if fields.len() < 2 {
                 continue;
             }
+            let Some(setting) = fields[0].as_str() else {
+                continue;
+            };
+            let Some(usec) = fields[1].as_u64().filter(|u| *u <= (i64::MAX / 1000) as u64)
+            else {
+                continue;
+            };
             let setting = format!("{}Sec", setting.strip_suffix("USec").unwrap_or(setting));
             schedule.push(format!("{setting}={}", format_timer_span(usec)));
         }
@@ -618,80 +727,22 @@ fn timer_schedule(props: &HashMap<String, Vec<String>>) -> Vec<String> {
     schedule
 }
 
-fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
-    let y = if month <= 2 { year - 1 } else { year };
-    let era = if y >= 0 { y } else { y - 399 } / 400;
-    let yoe = y - era * 400;
-    let mp = month + if month > 2 { -3 } else { 9 };
-    let doy = (153 * mp + 2) / 5 + day - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    era * 146097 + doe - 719468
-}
-
-fn parse_systemd_date(value: &str) -> Option<i64> {
-    let fields: Vec<&str> = value.split_whitespace().collect();
-    let date_idx = fields
-        .iter()
-        .position(|f| f.contains('-') && f.len() == 10)?;
-    let mut date = fields[date_idx].split('-');
-    let year: i64 = date.next()?.parse().ok()?;
-    let month: i64 = date.next()?.parse().ok()?;
-    let day: i64 = date.next()?.parse().ok()?;
-    let time = fields.get(date_idx + 1)?;
-    let mut time_parts = time.split(':');
-    let hour: i64 = time_parts.next()?.parse().ok()?;
-    let minute: i64 = time_parts.next()?.parse().ok()?;
-    let second: i64 = time_parts.next()?.parse().ok()?;
-    let tz = fields.get(date_idx + 2).copied().unwrap_or("UTC");
-    let naive_secs =
-        days_from_civil(year, month, day) * 86_400 + hour * 3600 + minute * 60 + second;
-    if tz == "UTC" || tz == "GMT" {
-        return Some(naive_secs * 1_000_000);
-    }
-    #[cfg(windows)]
-    {
-        return Some(naive_secs * 1_000_000);
-    }
-    #[cfg(not(windows))]
-    {
-    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
-    tm.tm_year = (year - 1900) as i32;
-    tm.tm_mon = (month - 1) as i32;
-    tm.tm_mday = day as i32;
-    tm.tm_hour = hour as i32;
-    tm.tm_min = minute as i32;
-    tm.tm_sec = second as i32;
-    tm.tm_isdst = -1;
-    let secs = unsafe { libc::mktime(&mut tm) };
-    if secs < 0 {
-        return None;
-    }
-    Some(secs as i64 * 1_000_000)
-    }
-}
-
-fn timer_usec(value: Option<&String>) -> Option<i64> {
-    let usec: u64 = value?.trim().parse().ok()?;
-    if usec == 0 || usec > i64::MAX as u64 {
-        return None;
-    }
-    Some(usec as i64)
-}
-
+#[cfg(target_os = "linux")]
 fn add_timer_details(
     map: &mut Map<String, Value>,
-    props: &HashMap<String, Vec<String>>,
+    props: &HashMap<String, crate::monitoring::dbus::Value>,
     now_usec: i64,
     monotonic_now: i64,
 ) {
-    let result = props
-        .get("Result")
-        .and_then(|v| v.first())
-        .map(|v| Value::String(v.clone()))
-        .unwrap_or(Value::Null);
-    map.insert("Result".to_string(), result);
     map.insert(
-        "TimerSchedule".to_string(),
+        "Result".into(),
+        props
+            .get("Result")
+            .map(|v| v.to_json())
+            .unwrap_or(Value::Null),
+    );
+    map.insert(
+        "TimerSchedule".into(),
         Value::Array(
             timer_schedule(props)
                 .into_iter()
@@ -699,88 +750,51 @@ fn add_timer_details(
                 .collect(),
         ),
     );
-    let last_realtime = props
-        .get("LastTriggerUSec")
-        .and_then(|v| v.first())
-        .and_then(|v| parse_systemd_date(v));
-    let last_monotonic = props
-        .get("LastTriggerUSecMonotonic")
-        .and_then(|v| v.first())
-        .and_then(|v| parse_systemd_span(v))
-        .filter(|usec| *usec > 0)
-        .map(|usec| now_usec + usec as i64 - monotonic_now);
-    if let Some(last) = last_realtime.or(last_monotonic) {
-        map.insert("LastTriggerUSec".to_string(), Value::Number(last.into()));
+    if let Some(last) = timer_usec(props.get("LastTriggerUSec")) {
+        map.insert("LastTriggerUSec".into(), Value::Number(last.into()));
     }
-    let mut next = props
-        .get("NextElapseUSecRealtime")
-        .and_then(|v| v.first())
-        .and_then(|v| parse_systemd_date(v));
-    if let Some(monotonic) = props
-        .get("NextElapseUSecMonotonic")
-        .and_then(|v| v.first())
-        .and_then(|v| parse_systemd_span(v))
-        .filter(|usec| *usec > 0)
-    {
-        let realtime = now_usec + monotonic as i64 - monotonic_now;
+    let mut next = timer_usec(props.get("NextElapseUSecRealtime"));
+    if let Some(monotonic) = timer_usec(props.get("NextElapseUSecMonotonic")) {
+        let realtime = now_usec + monotonic - monotonic_now;
         if next.map(|n| realtime < n).unwrap_or(true) {
             next = Some(realtime);
         }
     }
     if let Some(next) = next {
-        map.insert("NextElapseUSec".to_string(), Value::Number(next.into()));
+        map.insert("NextElapseUSec".into(), Value::Number(next.into()));
     }
 }
 
-fn add_timer_job_details(map: &mut Map<String, Value>, props: &HashMap<String, String>) {
+#[cfg(target_os = "linux")]
+fn add_timer_job_details(
+    map: &mut Map<String, Value>,
+    props: &HashMap<String, crate::monitoring::dbus::Value>,
+) {
     let Some(start) = timer_usec(props.get("InactiveExitTimestampMonotonic")) else {
         return;
     };
     let mut end = timer_usec(props.get("InactiveEnterTimestampMonotonic")).unwrap_or(0);
-    if props.get("SubState").map(String::as_str) == Some("exited") {
+    if props.get("SubState").and_then(|v| v.as_str()) == Some("exited") {
         end = timer_usec(props.get("ActiveEnterTimestampMonotonic")).unwrap_or(0);
     }
     if end < start {
-        map.insert(
-            "JobResult".to_string(),
-            Value::String("running".to_string()),
-        );
+        map.insert("JobResult".into(), Value::String("running".into()));
         return;
     }
-    let result = props
-        .get("Result")
-        .map(|v| Value::String(v.clone()))
-        .unwrap_or(Value::Null);
-    map.insert("JobResult".to_string(), result);
     map.insert(
-        "JobDurationUSec".to_string(),
+        "JobResult".into(),
+        props
+            .get("Result")
+            .map(|v| v.to_json())
+            .unwrap_or(Value::Null),
+    );
+    map.insert(
+        "JobDurationUSec".into(),
         Value::Number((end - start).into()),
     );
-    if let Some(status) = props
-        .get("ExecMainStatus")
-        .and_then(|v| v.trim().parse::<i64>().ok())
-    {
-        map.insert("JobExitStatus".to_string(), Value::Number(status.into()));
+    if let Some(status) = props.get("ExecMainStatus") {
+        map.insert("JobExitStatus".into(), status.to_json());
     }
-}
-
-fn parse_show_blocks(output: &str) -> HashMap<String, HashMap<String, String>> {
-    // systemctl show prints one block per unit separated by a blank
-    // line, with properties in no guaranteed order (Id is not first),
-    // so collect each block before keying it by Id.
-    let mut result: HashMap<String, HashMap<String, String>> = HashMap::new();
-    for block in output.split("\n\n") {
-        let mut props: HashMap<String, String> = HashMap::new();
-        for line in block.lines() {
-            if let Some((k, v)) = line.split_once('=') {
-                props.insert(k.trim().to_string(), v.trim().to_string());
-            }
-        }
-        if let Some(id) = props.get("Id").cloned() {
-            result.insert(id, props);
-        }
-    }
-    result
 }
 
 #[cfg(test)]
@@ -796,38 +810,55 @@ mod tests {
     }
 
     #[test]
-    fn timer_span_parsing_and_formatting() {
-        assert_eq!(parse_systemd_span("15min"), Some(900_000_000));
-        assert_eq!(parse_systemd_span("40min 53.771880s"), Some(2_453_771_880));
-        assert_eq!(parse_systemd_span("infinity"), None);
-        assert_eq!(parse_systemd_span("0"), Some(0));
+    fn name_strips_one_service_suffix() {
+        let strip = |n: &str| n.strip_suffix(".service").unwrap_or(n).to_string();
+        assert_eq!(strip("foo.service.service"), "foo.service");
+        assert_eq!(strip("foo.service"), "foo");
+        assert_eq!(strip("foo.timer"), "foo.timer");
+    }
+
+    #[test]
+    fn timer_span_formatting() {
         assert_eq!(format_timer_span(900_000_000), "15m");
         assert_eq!(format_timer_span(3_600_000_000), "1h");
         assert_eq!(format_timer_span(90_000_000), "1m30s");
         assert_eq!(format_timer_span(30_000_000), "30s");
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
-    fn timer_details_from_systemctl_props() {
-        let mut props: HashMap<String, Vec<String>> = HashMap::new();
-        props.insert("Result".into(), vec!["success".into()]);
-        props.insert(
-            "TimersCalendar".into(),
-            vec!["{ OnCalendar=*-*-* 06:00:00 ; next_elapse=Wed 2026-12-31 06:00:00 UTC }".into()],
-        );
-        props.insert(
-            "TimersMonotonic".into(),
-            vec!["{ OnBootUSec=15min ; next_elapse=15min }".into()],
-        );
-        props.insert(
-            "LastTriggerUSec".into(),
-            vec!["Wed 2026-12-30 20:13:07 UTC".into()],
-        );
-        props.insert(
-            "NextElapseUSecRealtime".into(),
-            vec!["Wed 2026-12-31 06:00:00 UTC".into()],
-        );
-        props.insert("NextElapseUSecMonotonic".into(), vec!["10min".into()]);
+    fn timer_details_from_dbus_props() {
+        use crate::monitoring::dbus::Value as DbusValue;
+        let props: HashMap<String, DbusValue> = [
+            ("Result".into(), DbusValue::Str("success".into())),
+            (
+                "TimersCalendar".into(),
+                DbusValue::Array(vec![DbusValue::Struct(vec![
+                    DbusValue::Str("OnCalendar".into()),
+                    DbusValue::Str("*-*-* 06:00:00".into()),
+                    DbusValue::U64(0),
+                ])]),
+            ),
+            (
+                "TimersMonotonic".into(),
+                DbusValue::Array(vec![DbusValue::Struct(vec![
+                    DbusValue::Str("OnBootUSec".into()),
+                    DbusValue::U64(900_000_000),
+                    DbusValue::U64(0),
+                ])]),
+            ),
+            ("LastTriggerUSec".into(), DbusValue::U64(123_000_000)),
+            (
+                "NextElapseUSecRealtime".into(),
+                DbusValue::U64(1_500_000_000),
+            ),
+            (
+                "NextElapseUSecMonotonic".into(),
+                DbusValue::U64(600_000_000),
+            ),
+        ]
+        .into_iter()
+        .collect();
         let mut map = Map::new();
         add_timer_details(&mut map, &props, 1_000_000_000, 400_000_000);
         assert_eq!(map["Result"], Value::String("success".into()));
@@ -838,27 +869,34 @@ mod tests {
                 Value::String("OnBootSec=15m".into()),
             ])
         );
-        assert_eq!(
-            map["LastTriggerUSec"].as_i64().unwrap(),
-            parse_systemd_date("Wed 2026-12-30 20:13:07 UTC").unwrap()
-        );
+        assert_eq!(map["LastTriggerUSec"].as_i64().unwrap(), 123_000_000);
         assert_eq!(map["NextElapseUSec"].as_i64().unwrap(), 1_200_000_000);
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn timer_job_details() {
-        let mut map = Map::new();
-        let props: HashMap<String, String> = [
-            ("SubState", "dead"),
-            ("Result", "success"),
-            ("ExecMainStatus", "0"),
-            ("InactiveExitTimestampMonotonic", "1000000"),
-            ("InactiveEnterTimestampMonotonic", "3500000"),
-            ("ActiveEnterTimestampMonotonic", "0"),
+        use crate::monitoring::dbus::Value as DbusValue;
+        let props: HashMap<String, DbusValue> = [
+            ("SubState".into(), DbusValue::Str("dead".into())),
+            ("Result".into(), DbusValue::Str("success".into())),
+            ("ExecMainStatus".into(), DbusValue::I64(0)),
+            (
+                "InactiveExitTimestampMonotonic".into(),
+                DbusValue::U64(1_000_000),
+            ),
+            (
+                "InactiveEnterTimestampMonotonic".into(),
+                DbusValue::U64(3_500_000),
+            ),
+            (
+                "ActiveEnterTimestampMonotonic".into(),
+                DbusValue::U64(0),
+            ),
         ]
-        .iter()
-        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .into_iter()
         .collect();
+        let mut map = Map::new();
         add_timer_job_details(&mut map, &props);
         assert_eq!(map["JobResult"], Value::String("success".into()));
         assert_eq!(map["JobDurationUSec"].as_i64().unwrap(), 2_500_000);
@@ -866,18 +904,12 @@ mod tests {
 
         let mut running = Map::new();
         let mut props = props.clone();
-        props.insert("InactiveEnterTimestampMonotonic".into(), "0".into());
+        props.insert(
+            "InactiveEnterTimestampMonotonic".into(),
+            DbusValue::U64(0),
+        );
         add_timer_job_details(&mut running, &props);
         assert_eq!(running["JobResult"], Value::String("running".into()));
         assert!(!running.contains_key("JobDurationUSec"));
-    }
-
-    #[test]
-    fn show_blocks_keyed_by_id_regardless_of_order() {
-        let out = "MemoryCurrent=[not set]\nId=a.service\nActiveState=active\nActiveEnterTimestamp=@1798064216\n\nMemoryCurrent=1024\nId=b.service\nActiveState=inactive\nActiveEnterTimestamp=\n";
-        let blocks = parse_show_blocks(out);
-        assert_eq!(blocks["a.service"]["ActiveState"], "active");
-        assert_eq!(blocks["a.service"]["MemoryCurrent"], "[not set]");
-        assert_eq!(blocks["b.service"]["MemoryCurrent"], "1024");
     }
 }
