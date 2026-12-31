@@ -800,6 +800,8 @@ pub struct ContainerStats {
     pub image: String,
     pub ports: String,
     pub update_available: bool,
+    pub stack: String,
+    pub disk_io: Option<[u64; 2]>,
 }
 
 impl Default for ContainerStats {
@@ -817,6 +819,8 @@ impl Default for ContainerStats {
             image: String::new(),
             ports: String::new(),
             update_available: false,
+            stack: String::new(),
+            disk_io: None,
         }
     }
 }
@@ -844,6 +848,12 @@ impl ContainerStats {
         p.push((10, text(&self.ports)));
         if self.update_available {
             p.push((11, boolv(true)));
+        }
+        if !self.stack.is_empty() {
+            p.push((12, text(&self.stack)));
+        }
+        if let Some(disk_io) = self.disk_io {
+            p.push((13, arr(vec![uint(disk_io[0]), uint(disk_io[1])])));
         }
         map(p)
     }

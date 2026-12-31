@@ -59,6 +59,15 @@ pub struct DockerManager {
     image_updates_disabled: bool,
     image_updates: Arc<Mutex<HashMap<String, (bool, Option<Instant>)>>>,
     image_updates_running: Arc<Mutex<bool>>,
+    include_stopped: bool,
+    last_block_io: HashMap<u16, HashMap<String, BlockIoSample>>,
+    has_block_io: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct BlockIoSample {
+    bytes: [u64; 2],
+    time_nanos: i128,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -81,6 +90,8 @@ struct ApiContainer {
     status: String,
     #[serde(rename = "Image", default)]
     image: String,
+    #[serde(rename = "State", default)]
+    state: String,
     #[serde(rename = "Health", default)]
     health: Option<ApiHealth>,
     #[serde(rename = "Ports", default)]
@@ -105,12 +116,30 @@ struct ApiPort {
 
 #[derive(Debug, Default, Deserialize)]
 struct ApiStats {
+    #[serde(rename = "read", default)]
+    read: String,
+    #[serde(rename = "blkio_stats", default)]
+    blkio_stats: Option<BlkioStats>,
     #[serde(rename = "cpu_stats", default)]
     cpu_stats: CpuStats,
     #[serde(rename = "memory_stats", default)]
     memory_stats: MemoryStats,
     #[serde(rename = "networks", default)]
     networks: HashMap<String, NetStats>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct BlkioStats {
+    #[serde(rename = "io_service_bytes_recursive", default)]
+    io_service_bytes_recursive: Option<Vec<BlkioStatEntry>>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct BlkioStatEntry {
+    #[serde(rename = "op", default)]
+    op: String,
+    #[serde(rename = "value", default)]
+    value: u64,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -167,6 +196,9 @@ impl DockerManager {
                     image_updates_disabled: true,
                     image_updates: Default::default(),
                     image_updates_running: Default::default(),
+                    include_stopped: false,
+                    last_block_io: HashMap::new(),
+                    has_block_io: false,
                 };
             }
             Some(v) => v,
@@ -216,6 +248,17 @@ impl DockerManager {
                 .unwrap_or(false),
             image_updates: Default::default(),
             image_updates_running: Default::default(),
+            include_stopped: {
+                let enabled = get_env("DOCKER_STOPPED_CONTAINERS")
+                    .map(|v| v == "true")
+                    .unwrap_or(false);
+                if enabled {
+                    log::info!("DOCKER_STOPPED_CONTAINERS enabled=true");
+                }
+                enabled
+            },
+            last_block_io: HashMap::new(),
+            has_block_io: false,
         }
     }
 
@@ -394,7 +437,12 @@ impl DockerManager {
         if self.endpoint.is_none() {
             return None;
         }
-        let resp = match self.request("/containers/json").await {
+        let list_path = if self.include_stopped {
+            "/containers/json?all=1"
+        } else {
+            "/containers/json"
+        };
+        let resp = match self.request(list_path).await {
             Ok(r) if r.status == 200 => r,
             _ => return None,
         };
@@ -417,10 +465,20 @@ impl DockerManager {
                 .first()
                 .map(|n| n.trim_start_matches('/').to_string())
                 .unwrap_or_else(|| id.clone());
-            if self.exclude.iter().any(|p| wildcard_match(p, &raw_name)) {
+            if self.is_excluded(&raw_name) {
+                log::debug!("Excluding container name={raw_name}");
                 continue;
             }
             valid.insert(id.clone());
+            if ctr.status.contains("second") {
+                self.cache.remove(&id);
+                for prev in self.prev.values_mut() {
+                    prev.remove(&id);
+                }
+                for samples in self.last_block_io.values_mut() {
+                    samples.remove(&id);
+                }
+            }
             let name = if let Some(labels) = &ctr.labels {
                 let template = get_env("CONTAINER_NAME_LABEL").unwrap_or_default();
                 if !template.is_empty() {
@@ -440,6 +498,32 @@ impl DockerManager {
                 raw_name.clone()
             };
             let (status_text, health) = parse_docker_status(&ctr.status);
+            if self.include_stopped && ctr.state != "running" {
+                let ports = self
+                    .cache
+                    .get(&id)
+                    .map(|prev| prev.ports.clone())
+                    .unwrap_or_default();
+                let item = ContainerStats {
+                    name,
+                    cpu: 0.0,
+                    mem: 0.0,
+                    network_sent: 0.0,
+                    network_recv: 0.0,
+                    bandwidth: [0, 0],
+                    health: 0,
+                    status: status_text,
+                    id: id.clone(),
+                    update_available: self.cached_image_update(&ctr.image),
+                    image: ctr.image,
+                    ports,
+                    stack: stack_name(ctr.labels.as_ref()),
+                    disk_io: None,
+                };
+                self.cache.insert(id, item.clone());
+                out.push(item);
+                continue;
+            }
             let stats_resp = match self
                 .request(&format!("/containers/{id}/stats?stream=0&one-shot=1"))
                 .await
@@ -451,6 +535,12 @@ impl DockerManager {
                 Ok(s) => s,
                 Err(_) => continue,
             };
+            let disk_io = self.calculate_block_io_rates(
+                &id,
+                api.blkio_stats.as_ref(),
+                cache_time_ms,
+                parse_rfc3339_nanos(&api.read).unwrap_or(0),
+            );
             let prev_ref = self.prev.entry(cache_time_ms).or_default();
             let prev = prev_ref.get(&id).cloned().unwrap_or_default();
             let cpu_container = api.cpu_stats.cpu_usage.total_usage;
@@ -573,6 +663,8 @@ impl DockerManager {
                 update_available: self.cached_image_update(&ctr.image),
                 image: ctr.image,
                 ports: port_parts.join(", "),
+                stack: stack_name(ctr.labels.as_ref()),
+                disk_io,
             };
             self.cache.insert(id, item.clone());
             out.push(item);
@@ -581,14 +673,90 @@ impl DockerManager {
         if let Some(prev) = self.prev.get_mut(&cache_time_ms) {
             prev.retain(|id, _| valid.contains(id));
         }
+        for samples in self.last_block_io.values_mut() {
+            samples.retain(|id, _| valid.contains(id));
+        }
         out.sort_by(|a, b| a.name.cmp(&b.name));
         Some(out)
+    }
+
+    fn is_excluded(&self, name: &str) -> bool {
+        self.exclude.iter().any(|p| wildcard_match(p, name))
+    }
+
+    fn calculate_block_io_rates(
+        &mut self,
+        container_id: &str,
+        blkio_stats: Option<&BlkioStats>,
+        cache_time_ms: u16,
+        read_nanos: i128,
+    ) -> Option<[u64; 2]> {
+        let blkio_stats = blkio_stats?;
+        let samples = self.last_block_io.entry(cache_time_ms).or_default();
+        let previous = samples.get(container_id).copied();
+        let Some(entries) = &blkio_stats.io_service_bytes_recursive else {
+            if previous.map(|p| p.bytes).unwrap_or([0, 0]) == [0, 0] {
+                samples.insert(
+                    container_id.to_string(),
+                    BlockIoSample {
+                        bytes: [0, 0],
+                        time_nanos: read_nanos,
+                    },
+                );
+            }
+            if !self.has_block_io {
+                return None;
+            }
+            return Some([0, 0]);
+        };
+        self.has_block_io = true;
+        let mut current = BlockIoSample {
+            bytes: [0, 0],
+            time_nanos: read_nanos,
+        };
+        for entry in entries {
+            if entry.op.eq_ignore_ascii_case("read") {
+                current.bytes[0] += entry.value;
+            } else if entry.op.eq_ignore_ascii_case("write") {
+                current.bytes[1] += entry.value;
+            }
+        }
+        samples.insert(container_id.to_string(), current);
+        let mut rates = [0u64; 2];
+        if let Some(previous) = previous {
+            let elapsed = (read_nanos - previous.time_nanos) as f64 / 1e9;
+            if elapsed > 0.0 {
+                for i in 0..2 {
+                    if current.bytes[i] > previous.bytes[i] {
+                        rates[i] = ((current.bytes[i] - previous.bytes[i]) as f64 / elapsed) as u64;
+                    }
+                }
+            }
+        }
+        Some(rates)
+    }
+
+    async fn ensure_not_excluded(&mut self, id: &str) -> Result<(), String> {
+        if self.exclude.is_empty() {
+            return Ok(());
+        }
+        let resp = self.request(&format!("/containers/{id}/json")).await?;
+        if resp.status != 200 {
+            return Err("container not found".to_string());
+        }
+        let value: serde_json::Value =
+            serde_json::from_slice(&resp.body).map_err(|_| "container not found".to_string())?;
+        match inspect_name(&value) {
+            Some(name) if !self.is_excluded(&name) => Ok(()),
+            _ => Err("container not found".to_string()),
+        }
     }
 
     pub async fn get_logs(&mut self, id: &str) -> Result<String, String> {
         if !valid_container_id(id) {
             return Err("invalid container id".to_string());
         }
+        self.ensure_not_excluded(id).await?;
         let resp = self
             .request(&format!(
                 "/containers/{id}/logs?timestamps=1&stdout=1&stderr=1&tail=200"
@@ -644,11 +812,131 @@ impl DockerManager {
         }
         let mut value: serde_json::Value =
             serde_json::from_slice(&resp.body).map_err(|e| e.to_string())?;
+        if !self.exclude.is_empty() {
+            match inspect_name(&value) {
+                Some(name) if !self.is_excluded(&name) => {}
+                _ => return Err("container not found".to_string()),
+            }
+        }
         if let Some(config) = value.get_mut("Config").and_then(|v| v.as_object_mut()) {
             config.remove("Env");
         }
         serde_json::to_string(&value).map_err(|e| e.to_string())
     }
+}
+
+fn inspect_name(value: &serde_json::Value) -> Option<String> {
+    let name = value.get("Name")?.as_str()?.trim_start_matches('/');
+    if name.is_empty() {
+        None
+    } else {
+        Some(name.to_string())
+    }
+}
+
+fn stack_name(labels: Option<&HashMap<String, String>>) -> String {
+    let Some(labels) = labels else {
+        return String::new();
+    };
+    if let Some(stack) = labels.get("com.docker.stack.namespace") {
+        if !stack.is_empty() {
+            return stack.clone();
+        }
+    }
+    labels
+        .get("com.docker.compose.project")
+        .cloned()
+        .unwrap_or_default()
+}
+
+fn parse_rfc3339_nanos(value: &str) -> Option<i128> {
+    let bytes = value.as_bytes();
+    if bytes.len() < 20 {
+        return None;
+    }
+    let num = |start: usize, len: usize| -> Option<i64> {
+        let part = value.get(start..start + len)?;
+        if !part.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        part.parse().ok()
+    };
+    if bytes[4] != b'-' || bytes[7] != b'-' || (bytes[10] != b'T' && bytes[10] != b't') {
+        return None;
+    }
+    if bytes[13] != b':' || bytes[16] != b':' {
+        return None;
+    }
+    let year = num(0, 4)?;
+    let month = num(5, 2)?;
+    let day = num(8, 2)?;
+    let hour = num(11, 2)?;
+    let minute = num(14, 2)?;
+    let second = num(17, 2)?;
+    if !(1..=12).contains(&month)
+        || !(1..=31).contains(&day)
+        || hour > 23
+        || minute > 59
+        || second > 60
+    {
+        return None;
+    }
+    let mut pos = 19;
+    let mut nanos: i128 = 0;
+    if bytes.get(pos) == Some(&b'.') {
+        pos += 1;
+        let start = pos;
+        while bytes.get(pos).map(|b| b.is_ascii_digit()).unwrap_or(false) {
+            pos += 1;
+        }
+        if pos == start {
+            return None;
+        }
+        let frac = &value[start..pos.min(start + 9)];
+        let mut scaled: i128 = frac.parse().ok()?;
+        for _ in frac.len()..9 {
+            scaled *= 10;
+        }
+        nanos = scaled;
+    }
+    let offset_seconds: i64 = match bytes.get(pos) {
+        Some(b'Z') | Some(b'z') => {
+            if pos + 1 != bytes.len() {
+                return None;
+            }
+            0
+        }
+        Some(sign @ (b'+' | b'-')) => {
+            if pos + 6 != bytes.len() || bytes[pos + 3] != b':' {
+                return None;
+            }
+            let oh = num(pos + 1, 2)?;
+            let om = num(pos + 4, 2)?;
+            if oh > 23 || om > 59 {
+                return None;
+            }
+            let total = oh * 3600 + om * 60;
+            if *sign == b'-' {
+                -total
+            } else {
+                total
+            }
+        }
+        _ => return None,
+    };
+    let adjusted_year = if month <= 2 { year - 1 } else { year };
+    let era = if adjusted_year >= 0 {
+        adjusted_year
+    } else {
+        adjusted_year - 399
+    } / 400;
+    let year_of_era = adjusted_year - era * 400;
+    let month_prime = if month > 2 { month - 3 } else { month + 9 };
+    let day_of_year = (153 * month_prime + 2) / 5 + day - 1;
+    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
+    let days = era * 146097 + day_of_era - 719468;
+    let seconds = days * 86400 + hour * 3600 + minute * 60 + second - offset_seconds;
+    Some(seconds as i128 * 1_000_000_000 + nanos)
 }
 
 fn valid_container_id(id: &str) -> bool {
@@ -866,10 +1154,139 @@ async fn registry_token(
     Ok(token.to_string())
 }
 
-async fn registry_digest(
+async fn manifest_request(
     client: &reqwest::Client,
-    image: &ImageRef,
+    url: &str,
+    token: &str,
+) -> Result<reqwest::Response, String> {
+    let mut request = client.head(url).timeout(Duration::from_secs(10)).header(
+        "Accept",
+        "application/vnd.docker.distribution.manifest.list.v2+json, \
+             application/vnd.docker.distribution.manifest.v2+json, \
+             application/vnd.oci.image.manifest.v1+json, \
+             application/vnd.oci.image.index.v1+json",
+    );
+    if !token.is_empty() {
+        request = request.bearer_auth(token);
+    }
+    request.send().await.map_err(|e| e.to_string())
+}
+
+fn parse_bearer_challenge(header: &str) -> Option<HashMap<String, String>> {
+    let header = header.trim();
+    if header.len() < 6 || !header.as_bytes()[..6].eq_ignore_ascii_case(b"bearer") {
+        return None;
+    }
+    let Some(rest) = header.get(6..) else {
+        return None;
+    };
+    let mut rest = rest.trim();
+    if rest.is_empty() {
+        return None;
+    }
+    let mut params = HashMap::new();
+    while !rest.is_empty() {
+        let Some(eq) = rest.find('=') else {
+            break;
+        };
+        if eq == 0 {
+            break;
+        }
+        let key = rest[..eq].trim().to_ascii_lowercase();
+        rest = rest[eq + 1..].trim();
+        let value;
+        if let Some(quoted) = rest.strip_prefix('"') {
+            match quoted.find('"') {
+                Some(end) => {
+                    value = quoted[..end].to_string();
+                    rest = quoted[end + 1..].trim();
+                }
+                None => {
+                    value = quoted.to_string();
+                    rest = "";
+                }
+            }
+        } else {
+            match rest.find(',') {
+                Some(comma) => {
+                    value = rest[..comma].trim().to_string();
+                    rest = rest[comma + 1..].trim();
+                }
+                None => {
+                    value = rest.trim().to_string();
+                    rest = "";
+                }
+            }
+        }
+        params.insert(key, value);
+        rest = rest.strip_prefix(',').unwrap_or(rest).trim();
+    }
+    Some(params)
+}
+
+fn bearer_challenge_auth_url(header: &str) -> Result<String, String> {
+    let params = parse_bearer_challenge(header).ok_or_else(|| "no bearer challenge".to_string())?;
+    let realm = params.get("realm").map(|v| v.as_str()).unwrap_or("");
+    if realm.is_empty() {
+        return Err("bearer challenge missing realm".to_string());
+    }
+    let mut auth_url =
+        url::Url::parse(realm).map_err(|e| format!("parse bearer challenge realm: {e}"))?;
+    if auth_url.scheme() != "https" || auth_url.host_str().unwrap_or("").is_empty() {
+        return Err(format!(
+            "bearer challenge realm {realm:?} is not an https URL"
+        ));
+    }
+    let existing: Vec<String> = auth_url
+        .query_pairs()
+        .map(|(k, _)| k.into_owned())
+        .collect();
+    for key in ["service", "scope"] {
+        if let Some(value) = params.get(key) {
+            if !value.is_empty() && !existing.iter().any(|k| k == key) {
+                auth_url.query_pairs_mut().append_pair(key, value);
+            }
+        }
+    }
+    Ok(auth_url.to_string())
+}
+
+async fn bearer_token_from_challenge(
+    client: &reqwest::Client,
+    header: &str,
 ) -> Result<String, String> {
+    let auth_url = bearer_challenge_auth_url(header)?;
+    let resp = client
+        .get(&auth_url)
+        .timeout(Duration::from_secs(10))
+        .send()
+        .await
+        .map_err(|e| e.to_string())?;
+    if !resp.status().is_success() {
+        return Err(format!("registry auth request failed: {}", resp.status()));
+    }
+    let value: serde_json::Value = resp.json().await.map_err(|e| e.to_string())?;
+    let token = value
+        .get("token")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim();
+    let token = if token.is_empty() {
+        value
+            .get("access_token")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+    } else {
+        token
+    };
+    if token.is_empty() {
+        return Err("registry auth response contained no token".to_string());
+    }
+    Ok(token.to_string())
+}
+
+async fn registry_digest(client: &reqwest::Client, image: &ImageRef) -> Result<String, String> {
     let token = registry_token(client, &image.registry, &image.repository).await?;
     let host = if image.registry == "docker.io" {
         "registry-1.docker.io"
@@ -880,20 +1297,20 @@ async fn registry_digest(
         "https://{host}/v2/{}/manifests/{}",
         image.repository, image.tag
     );
-    let mut request = client
-        .head(&url)
-        .timeout(Duration::from_secs(10))
-        .header(
-            "Accept",
-            "application/vnd.docker.distribution.manifest.list.v2+json, \
-             application/vnd.docker.distribution.manifest.v2+json, \
-             application/vnd.oci.image.manifest.v1+json, \
-             application/vnd.oci.image.index.v1+json",
-        );
-    if !token.is_empty() {
-        request = request.bearer_auth(token);
+    let mut resp = manifest_request(client, &url, &token).await?;
+    if resp.status().as_u16() == 401 && token.is_empty() {
+        let challenge = resp
+            .headers()
+            .get("www-authenticate")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_string();
+        if let Ok(challenge_token) = bearer_token_from_challenge(client, &challenge).await {
+            if !challenge_token.is_empty() {
+                resp = manifest_request(client, &url, &challenge_token).await?;
+            }
+        }
     }
-    let resp = request.send().await.map_err(|e| e.to_string())?;
     if !resp.status().is_success() {
         return Err(format!("manifest request failed: {}", resp.status()));
     }
@@ -946,7 +1363,6 @@ mod image_update_tests {
         );
     }
 }
-
 
 async fn request_endpoint(
     endpoint: &Endpoint,
@@ -1047,4 +1463,335 @@ async fn check_image_update(
     }
     let remote = registry_digest(client, parsed).await?;
     Ok(!local.contains(&remote))
+}
+
+#[cfg(test)]
+mod docker_v022_tests {
+    use super::*;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    fn test_manager(endpoint: Option<Endpoint>) -> DockerManager {
+        DockerManager {
+            endpoint,
+            timeout: Duration::from_secs(5),
+            is_podman: false,
+            exclude: Vec::new(),
+            prev: HashMap::new(),
+            cache: HashMap::new(),
+            image_updates_disabled: true,
+            image_updates: Default::default(),
+            image_updates_running: Default::default(),
+            include_stopped: false,
+            last_block_io: HashMap::new(),
+            has_block_io: false,
+        }
+    }
+
+    fn blkio(entries: Option<Vec<(&str, u64)>>) -> Option<BlkioStats> {
+        Some(BlkioStats {
+            io_service_bytes_recursive: entries.map(|list| {
+                list.into_iter()
+                    .map(|(op, value)| BlkioStatEntry {
+                        op: op.to_string(),
+                        value,
+                    })
+                    .collect()
+            }),
+        })
+    }
+
+    fn rw(read: u64, write: u64) -> Option<BlkioStats> {
+        blkio(Some(vec![("read", read), ("write", write)]))
+    }
+
+    const SEC: i128 = 1_000_000_000;
+
+    #[test]
+    fn block_io_rates() {
+        let mut dm = test_manager(None);
+        let null = blkio(None);
+        assert_eq!(dm.calculate_block_io_rates("c", None, 1000, 0), None);
+        assert_eq!(
+            dm.calculate_block_io_rates("c", null.as_ref(), 1000, SEC),
+            None
+        );
+        assert_eq!(
+            dm.calculate_block_io_rates("c", null.as_ref(), 1000, 3600 * SEC),
+            None
+        );
+        assert_eq!(
+            dm.calculate_block_io_rates("c", rw(1000, 2000).as_ref(), 1000, 3601 * SEC),
+            Some([1000, 2000])
+        );
+        assert_eq!(
+            dm.calculate_block_io_rates("c", rw(3500, 7000).as_ref(), 1000, 3601 * SEC + SEC / 2),
+            Some([5000, 10000])
+        );
+        assert_eq!(
+            dm.calculate_block_io_rates("c", rw(100, 9000).as_ref(), 1000, 3603 * SEC),
+            Some([0, 1333])
+        );
+        assert_eq!(
+            dm.calculate_block_io_rates("c", None, 1000, 3604 * SEC),
+            None
+        );
+        assert_eq!(
+            dm.calculate_block_io_rates("c", null.as_ref(), 1000, 3605 * SEC),
+            Some([0, 0])
+        );
+        assert_eq!(
+            dm.calculate_block_io_rates("c", rw(500, 9800).as_ref(), 1000, 3607 * SEC),
+            Some([100, 200])
+        );
+        assert_eq!(
+            dm.calculate_block_io_rates("other", null.as_ref(), 1000, 3607 * SEC),
+            Some([0, 0])
+        );
+        assert_eq!(
+            dm.calculate_block_io_rates("c", rw(500, 9800).as_ref(), 60000, 3608 * SEC),
+            Some([0, 0])
+        );
+        assert_eq!(
+            dm.calculate_block_io_rates("c", rw(500, 9800).as_ref(), 1000, 3607 * SEC),
+            Some([0, 0])
+        );
+    }
+
+    #[test]
+    fn block_io_sums_devices() {
+        let mut dm = test_manager(None);
+        let empty = blkio(Some(Vec::new()));
+        assert_eq!(
+            dm.calculate_block_io_rates("c", empty.as_ref(), 1000, 0),
+            Some([0, 0])
+        );
+        let entries = blkio(Some(vec![
+            ("Read", 1),
+            ("Write", 10),
+            ("Total", 11),
+            ("read", 2),
+            ("write", 20),
+            ("", 5),
+        ]));
+        assert_eq!(
+            dm.calculate_block_io_rates("c", entries.as_ref(), 1000, SEC),
+            Some([3, 30])
+        );
+    }
+
+    #[test]
+    fn stack_name_precedence() {
+        let mut labels = HashMap::new();
+        labels.insert(
+            "com.docker.stack.namespace".to_string(),
+            "swarm".to_string(),
+        );
+        labels.insert(
+            "com.docker.compose.project".to_string(),
+            "compose".to_string(),
+        );
+        assert_eq!(stack_name(Some(&labels)), "swarm");
+        labels.remove("com.docker.stack.namespace");
+        assert_eq!(stack_name(Some(&labels)), "compose");
+        labels.clear();
+        assert_eq!(stack_name(Some(&labels)), "");
+        assert_eq!(stack_name(None), "");
+    }
+
+    #[test]
+    fn rfc3339_parsing() {
+        assert_eq!(parse_rfc3339_nanos("1970-01-01T00:00:00Z"), Some(0));
+        assert_eq!(
+            parse_rfc3339_nanos("1970-01-01T00:00:01.5Z"),
+            Some(1_500_000_000)
+        );
+        assert_eq!(parse_rfc3339_nanos("1970-01-01T01:00:00+01:00"), Some(0));
+        assert_eq!(parse_rfc3339_nanos("1969-12-31T19:00:00-05:00"), Some(0));
+        let a = parse_rfc3339_nanos("2026-12-30T12:00:00.123456789Z").unwrap();
+        let b = parse_rfc3339_nanos("2026-12-30T12:00:02.123456789Z").unwrap();
+        assert_eq!(b - a, 2 * SEC);
+        assert_eq!(parse_rfc3339_nanos(""), None);
+        assert_eq!(parse_rfc3339_nanos("2026-13-01T00:00:00Z"), None);
+        assert_eq!(parse_rfc3339_nanos("2026-12-30 12:00:00Z"), None);
+    }
+
+    #[test]
+    fn bearer_challenge_parsing() {
+        let params = parse_bearer_challenge(
+            "Bearer realm=\"https://codeberg.org/v2/token\",service=\"container_registry\",scope=\"repository:forgejo/forgejo:pull\"",
+        )
+        .unwrap();
+        assert_eq!(params["realm"], "https://codeberg.org/v2/token");
+        assert_eq!(params["service"], "container_registry");
+        assert_eq!(params["scope"], "repository:forgejo/forgejo:pull");
+        let params =
+            parse_bearer_challenge("bearer realm=https://example.com/token , service=registry")
+                .unwrap();
+        assert_eq!(params["realm"], "https://example.com/token");
+        assert_eq!(params["service"], "registry");
+        let params = parse_bearer_challenge(
+            "Bearer realm=\"https://example.com/token\",scope=\"repository:a:pull,push\"",
+        )
+        .unwrap();
+        assert_eq!(params["scope"], "repository:a:pull,push");
+        assert!(parse_bearer_challenge("Basic realm=\"registry\"").is_none());
+        assert!(parse_bearer_challenge("Bearer").is_none());
+        assert!(parse_bearer_challenge("").is_none());
+    }
+
+    #[test]
+    fn bearer_challenge_auth_urls() {
+        assert_eq!(
+            bearer_challenge_auth_url(
+                "Bearer realm=\"https://codeberg.org/v2/token\",service=\"container_registry\",scope=\"repository:forgejo/forgejo:pull\""
+            )
+            .unwrap(),
+            "https://codeberg.org/v2/token?service=container_registry&scope=repository%3Aforgejo%2Fforgejo%3Apull"
+        );
+        assert_eq!(
+            bearer_challenge_auth_url(
+                "Bearer realm=\"https://example.com/token?service=keep\",service=\"other\",scope=\"repository:a:pull\""
+            )
+            .unwrap(),
+            "https://example.com/token?service=keep&scope=repository%3Aa%3Apull"
+        );
+        assert!(bearer_challenge_auth_url(
+            "Bearer realm=\"http://169.254.169.254/latest/meta-data/\",service=\"registry\""
+        )
+        .is_err());
+        assert!(bearer_challenge_auth_url("Bearer realm=\"/v2/token\"").is_err());
+        assert!(bearer_challenge_auth_url("Bearer service=\"registry\"").is_err());
+        assert!(bearer_challenge_auth_url("Basic realm=\"registry\"").is_err());
+    }
+
+    #[derive(Default)]
+    struct FakeDocker {
+        list_all: String,
+        list_running: String,
+        written: u64,
+        paths: Vec<String>,
+    }
+
+    fn fake_docker(state: Arc<Mutex<FakeDocker>>) -> Endpoint {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else {
+                    continue;
+                };
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let request = String::from_utf8_lossy(&buf[..n]).to_string();
+                let path = request.split_whitespace().nth(1).unwrap_or("").to_string();
+                let body = {
+                    let mut fake = state.lock().unwrap();
+                    fake.paths.push(path.clone());
+                    if path.starts_with("/containers/json") {
+                        if path.contains("all=1") {
+                            fake.list_all.clone()
+                        } else {
+                            fake.list_running.clone()
+                        }
+                    } else if path.contains("/stats") {
+                        fake.written += 5000;
+                        format!(
+                            "{{\"read\":\"2026-01-01T00:00:{:02}Z\",\"memory_stats\":{{\"usage\":1048576}},\"blkio_stats\":{{\"io_service_bytes_recursive\":[{{\"op\":\"write\",\"value\":{}}}]}}}}",
+                            fake.written / 1000,
+                            fake.written
+                        )
+                    } else if path.contains("/logs") {
+                        "hello logs".to_string()
+                    } else if path.contains("aaaaaaaaaaaa") {
+                        "{\"Name\":\"/hidden-one\",\"Config\":{\"Env\":[\"A=B\"]}}".to_string()
+                    } else {
+                        "{\"Name\":\"/visible-one\",\"Config\":{\"Env\":[\"A=B\"]}}".to_string()
+                    }
+                };
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(response.as_bytes());
+            }
+        });
+        Endpoint::Tcp(addr)
+    }
+
+    #[tokio::test]
+    async fn collect_stopped_stack_and_disk_io() {
+        let state = Arc::new(Mutex::new(FakeDocker {
+            list_all: "[
+                {\"Id\":\"aaaaaaaaaaaa1111\",\"Names\":[\"/web\"],\"Image\":\"web:1\",\"State\":\"running\",\"Status\":\"Up 3 days\",\"Labels\":{\"com.docker.compose.project\":\"shop\"}},
+                {\"Id\":\"bbbbbbbbbbbb2222\",\"Names\":[\"/worker\"],\"Image\":\"worker:1\",\"State\":\"exited\",\"Status\":\"Exited (1) 2 hours ago\",\"Labels\":{\"com.docker.compose.project\":\"shop\"}},
+                {\"Id\":\"cccccccccccc3333\",\"Names\":[\"/db\"],\"Image\":\"db:1\",\"State\":\"paused\",\"Status\":\"Up 2 hours (Paused)\",\"Labels\":{\"com.docker.stack.namespace\":\"swarmy\",\"com.docker.compose.project\":\"shop\"}}
+            ]"
+            .to_string(),
+            list_running: "[]".to_string(),
+            ..Default::default()
+        }));
+        let mut dm = test_manager(Some(fake_docker(state.clone())));
+        dm.include_stopped = true;
+        let stats = dm.collect(1000).await.unwrap();
+        assert_eq!(stats.len(), 3);
+        let by_name: HashMap<&str, &ContainerStats> =
+            stats.iter().map(|s| (s.name.as_str(), s)).collect();
+        assert_eq!(by_name["web"].stack, "shop");
+        assert_eq!(by_name["web"].disk_io, Some([0, 0]));
+        assert_eq!(by_name["worker"].stack, "shop");
+        assert_eq!(by_name["worker"].status, "Exited (1) 2 hours ago");
+        assert_eq!(by_name["worker"].health, 0);
+        assert_eq!(by_name["worker"].cpu, 0.0);
+        assert_eq!(by_name["worker"].mem, 0.0);
+        assert_eq!(by_name["worker"].bandwidth, [0, 0]);
+        assert_eq!(by_name["worker"].disk_io, None);
+        assert_eq!(by_name["db"].stack, "swarmy");
+        assert_eq!(by_name["db"].disk_io, None);
+        let paths = state.lock().unwrap().paths.clone();
+        assert_eq!(paths[0], "/containers/json?all=1");
+        assert_eq!(paths.iter().filter(|p| p.contains("/stats")).count(), 1);
+        assert!(paths[1].contains("aaaaaaaaaaaa"));
+        let stats = dm.collect(1000).await.unwrap();
+        let web = stats.iter().find(|s| s.name == "web").unwrap();
+        assert_eq!(web.disk_io, Some([0, 1000]));
+        state.lock().unwrap().list_all = "[]".to_string();
+        let stats = dm.collect(1000).await.unwrap();
+        assert!(stats.is_empty());
+        assert!(dm.last_block_io[&1000].is_empty());
+    }
+
+    #[tokio::test]
+    async fn collect_default_lists_running_only() {
+        let state = Arc::new(Mutex::new(FakeDocker {
+            list_all: "[]".to_string(),
+            list_running: "[{\"Id\":\"aaaaaaaaaaaa1111\",\"Names\":[\"/web\"],\"Image\":\"web:1\",\"State\":\"running\",\"Status\":\"Up 3 days\"}]".to_string(),
+            ..Default::default()
+        }));
+        let mut dm = test_manager(Some(fake_docker(state.clone())));
+        let stats = dm.collect(1000).await.unwrap();
+        assert_eq!(stats.len(), 1);
+        assert_eq!(stats[0].stack, "");
+        assert_eq!(state.lock().unwrap().paths[0], "/containers/json");
+    }
+
+    #[tokio::test]
+    async fn logs_and_info_refuse_excluded_containers() {
+        let state = Arc::new(Mutex::new(FakeDocker::default()));
+        let mut dm = test_manager(Some(fake_docker(state)));
+        dm.exclude = vec!["hidden*".to_string()];
+        assert_eq!(
+            dm.get_logs("aaaaaaaaaaaa").await.unwrap_err(),
+            "container not found"
+        );
+        assert_eq!(
+            dm.get_info("aaaaaaaaaaaa").await.unwrap_err(),
+            "container not found"
+        );
+        assert_eq!(dm.get_logs("bbbbbbbbbbbb").await.unwrap(), "hello logs");
+        let info = dm.get_info("bbbbbbbbbbbb").await.unwrap();
+        assert!(info.contains("visible-one"));
+        assert!(!info.contains("Env"));
+    }
 }
