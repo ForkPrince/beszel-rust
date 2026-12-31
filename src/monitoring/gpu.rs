@@ -122,10 +122,43 @@ impl GpuManager {
         } else {
             selected_collectors()
         };
+        let started = manager.start_collectors(&collectors);
+        if started == 0 {
+            log::info!("No GPU collector available - see https://beszel.dev/guide/gpu");
+            return None;
+        }
+        Some(manager)
+    }
+
+    /// Start collectors in priority order, one per vendor group, like
+    /// Go startCollectorsByPriority. NVML init failure falls through
+    /// to the next collector; nvtop is exclusive (skipped when other
+    /// collectors are selected, remaining collectors only start if
+    /// nvtop fails).
+    fn start_collectors(&self, collectors: &[String]) -> usize {
         let mut started = 0;
         let mut started_groups: Vec<&str> = Vec::new();
-        for collector in &collectors {
-            // One collector per vendor group, like the Go agent.
+        for (i, collector) in collectors.iter().enumerate() {
+            if collector == "nvtop" {
+                if !started_groups.is_empty() {
+                    log::warn!("Skipping nvtop because other collectors are selected");
+                    continue;
+                }
+                if !which("nvtop") {
+                    log::warn!("GPU collector 'nvtop' unavailable or unsupported");
+                    continue;
+                }
+                let remaining: Vec<String> = collectors[i + 1..].to_vec();
+                let m = self.clone();
+                let fallback_manager = self.clone();
+                std::thread::spawn(move || {
+                    run_nvtop(m, Some(Box::new(move || {
+                        fallback_manager.start_collectors(&remaining);
+                    })))
+                });
+                log::info!("GPU collector: nvtop");
+                return started + 1;
+            }
             let group = match collector.as_str() {
                 "nvml" | "nvidia-smi" => "nvidia",
                 "rocm-smi" | "amd_sysfs" => "amd",
@@ -135,12 +168,9 @@ impl GpuManager {
             if !group.is_empty() && started_groups.contains(&group) {
                 continue;
             }
-            let m = manager.clone();
+            let m = self.clone();
             let ok = match collector.as_str() {
-                "nvml" => {
-                    std::thread::spawn(move || nvml::run(m));
-                    true
-                }
+                "nvml" => nvml::try_start(m),
                 "nvidia-smi" if which("nvidia-smi") => {
                     std::thread::spawn(move || run_nvidia_smi(m));
                     true
@@ -161,10 +191,6 @@ impl GpuManager {
                     std::thread::spawn(move || run_intel_sysfs(m));
                     true
                 }
-                "nvtop" if which("nvtop") => {
-                    std::thread::spawn(move || run_nvtop(m));
-                    true
-                }
                 "tegrastats" if which("tegrastats") => {
                     std::thread::spawn(move || run_tegrastats(m));
                     true
@@ -182,11 +208,19 @@ impl GpuManager {
                 }
             }
         }
-        if started == 0 {
-            log::info!("No GPU collector available - see https://beszel.dev/guide/gpu");
-            return None;
-        }
-        Some(manager)
+        started
+    }
+
+    /// Zero instantaneous values for a suspended GPU, like Go, so
+    /// stale temperature/memory are not reported while it sleeps.
+    fn zero_instant(&self, id: &str, name: &str) {
+        let mut state = self.state.lock().unwrap();
+        let gpu = state.gpus.entry(id.to_string()).or_insert_with(|| Accum {
+            name: name.to_string(),
+            ..Default::default()
+        });
+        gpu.temperature = 0.0;
+        gpu.memory_used = 0.0;
     }
 
     fn record(&self, sample: GpuSample) {
@@ -236,7 +270,7 @@ impl GpuManager {
             let mut avg = if delta_count > 0 {
                 GPUData {
                     name: gpu.name.clone(),
-                    temperature: gpu.temperature,
+                    temperature: round_two(gpu.temperature),
                     memory_used: round_two(gpu.memory_used),
                     memory_total: round_two(gpu.memory_total),
                     usage: round_two((gpu.usage_sum - prev.usage_sum) / delta_count as f64),
@@ -259,14 +293,14 @@ impl GpuManager {
                 }
             } else if let Some(last) = state.last_avg.get(id) {
                 let mut last = last.clone();
-                last.temperature = gpu.temperature;
+                last.temperature = round_two(gpu.temperature);
                 last.memory_used = round_two(gpu.memory_used);
                 last.memory_total = round_two(gpu.memory_total);
                 last
             } else {
                 GPUData {
                     name: gpu.name.clone(),
-                    temperature: gpu.temperature,
+                    temperature: round_two(gpu.temperature),
                     memory_used: round_two(gpu.memory_used),
                     memory_total: round_two(gpu.memory_total),
                     ..Default::default()
@@ -604,6 +638,9 @@ mod nvml {
         true
     }
 
+    // NVML device handles are used only from the collector thread.
+    unsafe impl Send for Collector {}
+
     struct Collector {
         lib: Lib,
         devices: Vec<Device>,
@@ -739,6 +776,7 @@ mod nvml {
                 let device = self.devices[i];
                 if !is_gpu_active(&self.bdfs[i]) {
                     log::debug!("NVML: GPU suspended, skipping {}", self.bdfs[i]);
+                    manager.zero_instant(&i.to_string(), &self.names[i]);
                     continue;
                 }
                 let mut utilization = Utilization::default();
@@ -746,6 +784,7 @@ mod nvml {
                     != SUCCESS
                 {
                     log::debug!("NVML: utilization failed (GPU likely suspended)");
+                    manager.zero_instant(&i.to_string(), &self.names[i]);
                     continue;
                 }
                 let mut temp: c_uint = 0;
@@ -828,24 +867,21 @@ mod nvml {
         }
     }
 
-    pub fn run(manager: GpuManager) {
-        let mut failures = 0u32;
-        loop {
-            match Collector::new() {
-                Ok(mut collector) => {
-                    log::info!("NVML: monitoring {} GPU(s)", collector.devices.len());
-                    loop {
-                        collector.collect(&manager);
-                        std::thread::sleep(Duration::from_secs(3));
-                    }
-                }
-                Err(e) => {
-                    failures += 1;
-                    let wait =
-                        Duration::from_secs((5u64 << failures.saturating_sub(1).min(6)).min(300));
-                    log::warn!("NVML collector unavailable ({e}), retrying in {wait:?}");
-                    std::thread::sleep(wait);
-                }
+    /// Initialize NVML synchronously; on failure return false so the
+    /// caller falls through to nvidia-smi, like Go.
+    pub fn try_start(manager: GpuManager) -> bool {
+        match Collector::new() {
+            Ok(mut collector) => {
+                log::info!("NVML: monitoring {} GPU(s)", collector.devices.len());
+                std::thread::spawn(move || loop {
+                    collector.collect(&manager);
+                    std::thread::sleep(Duration::from_secs(3));
+                });
+                true
+            }
+            Err(e) => {
+                log::warn!("Failed to initialize NVML: {e}");
+                false
             }
         }
     }
@@ -1487,7 +1523,7 @@ fn xe_gpu_name() -> String {
     "GPU".to_string()
 }
 
-fn run_nvtop(manager: GpuManager) {
+fn run_nvtop(manager: GpuManager, mut on_failure: Option<Box<dyn FnOnce() + Send>>) {
     let mut failures = 0u32;
     loop {
         let mut valid = false;
@@ -1525,6 +1561,10 @@ fn run_nvtop(manager: GpuManager) {
         }
         if valid {
             failures = 0;
+        } else if let Some(fallback) = on_failure.take() {
+            log::warn!("nvtop produced no valid data, falling back to remaining collectors");
+            fallback();
+            return;
         } else {
             failures += 1;
             if failures > 5 {
@@ -1756,5 +1796,27 @@ mod tests {
         // No new samples: last average is returned again.
         let data = manager.current(60_000);
         assert_eq!(data["0"].usage, 30.0);
+    }
+
+    #[test]
+    fn temperature_rounded_and_suspended_zeroed() {
+        let manager = GpuManager {
+            state: Arc::new(Mutex::new(State::default())),
+        };
+        manager.record(GpuSample {
+            id: "0".into(),
+            name: "RTX".into(),
+            temperature: 51.234,
+            memory_used: 100.0,
+            memory_total: 1000.0,
+            usage: 10.0,
+            ..Default::default()
+        });
+        assert_eq!(manager.current(60_000)["0"].temperature, 51.23);
+        manager.zero_instant("0", "RTX");
+        let data = manager.current(60_000);
+        assert_eq!(data["0"].temperature, 0.0);
+        assert_eq!(data["0"].memory_used, 0.0);
+        assert_eq!(data["0"].memory_total, 1000.0);
     }
 }
