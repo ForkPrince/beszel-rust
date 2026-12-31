@@ -1,4 +1,6 @@
-use crate::config::{bytes_to_gigabytes, bytes_to_megabytes, etc_root, get_env, proc_root, round_two};
+use crate::config::{
+    bytes_to_gigabytes, bytes_to_megabytes, etc_root, get_env, proc_root, round_two, sys_root,
+};
 use crate::wire::FsStats;
 use std::collections::{BTreeMap, HashMap};
 use std::ffi::CString;
@@ -6,8 +8,9 @@ use std::fs;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct DiskCounter {
+    pub label: String,
     pub read_bytes: u64,
     pub write_bytes: u64,
     pub read_time: u64,
@@ -64,6 +67,7 @@ pub fn parse_diskstats(content: &str) -> BTreeMap<String, DiskCounter> {
         out.insert(
             name,
             DiskCounter {
+                label: String::new(),
                 read_bytes: sectors_read.saturating_mul(512),
                 write_bytes: sectors_written.saturating_mul(512),
                 read_time: p(6),
@@ -97,9 +101,20 @@ pub fn read_diskstats() -> BTreeMap<String, DiskCounter> {
             .collect();
     }
     #[cfg(not(any(target_os = "windows", target_os = "macos")))]
-    fs::read_to_string(proc_root().join("diskstats"))
-        .map(|s| parse_diskstats(&s))
-        .unwrap_or_default()
+    {
+        let mut counters = fs::read_to_string(proc_root().join("diskstats"))
+            .map(|s| parse_diskstats(&s))
+            .unwrap_or_default();
+        // Device-mapper label (e.g. ubuntu--vg-ubuntu--lv for dm-0), like
+        // gopsutil's Label; find_io_device matches on it as well as the name.
+        for (name, counter) in counters.iter_mut() {
+            if let Ok(label) = fs::read_to_string(sys_root().join(format!("block/{name}/dm/name")))
+            {
+                counter.label = label.trim().to_string();
+            }
+        }
+        counters
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -149,9 +164,46 @@ fn parse_mounts() -> Vec<MountEntry> {
     }
     #[cfg(not(any(target_os = "windows", target_os = "macos")))]
     {
-    let content = fs::read_to_string(proc_root().join("self/mounts"))
-        .or_else(|_| fs::read_to_string(proc_root().join("mounts")))
-        .unwrap_or_default();
+    // gopsutil Partitions: HOST_PROC_MOUNTINFO's directory wins with no
+    // fallback, else $HOST_PROC/1 (host init's mounts), else self.
+    let mount_roots: Vec<std::path::PathBuf> =
+        match get_env("HOST_PROC_MOUNTINFO").filter(|v| !v.is_empty()) {
+            Some(path) => vec![Path::new(&path)
+                .parent()
+                .map(Path::to_path_buf)
+                .unwrap_or_default()],
+            None => vec![proc_root().join("1"), proc_root().join("self")],
+        };
+    for root in &mount_roots {
+        if let Ok(content) = fs::read_to_string(root.join("mountinfo")) {
+            return parse_mountinfo(
+                &content,
+                |device| {
+                    fs::canonicalize(device)
+                        .ok()
+                        .map(|p| p.display().to_string())
+                },
+                |block_id| {
+                    fs::read_link(sys_root().join(format!("dev/block/{block_id}")))
+                        .ok()
+                        .and_then(|p| {
+                            p.file_name()
+                                .and_then(|n| n.to_str())
+                                .map(str::to_string)
+                        })
+                },
+            );
+        }
+        if let Ok(content) = fs::read_to_string(root.join("mounts")) {
+            return parse_mounts_content(&content);
+        }
+    }
+    Vec::new()
+    }
+}
+
+
+fn parse_mounts_content(content: &str) -> Vec<MountEntry> {
     let mut entries = Vec::new();
     for line in content.lines() {
         let fields: Vec<&str> = line.split_whitespace().collect();
@@ -165,36 +217,60 @@ fn parse_mounts() -> Vec<MountEntry> {
         });
     }
     entries
-    }
 }
 
-fn is_pseudo_fs(fstype: &str) -> bool {
-    matches!(
-        fstype,
-        "proc"
-            | "sysfs"
-            | "devtmpfs"
-            | "devpts"
-            | "tmpfs"
-            | "cgroup"
-            | "cgroup2"
-            | "pstore"
-            | "securityfs"
-            | "debugfs"
-            | "tracefs"
-            | "configfs"
-            | "fusectl"
-            | "mqueue"
-            | "hugetlbfs"
-            | "autofs"
-            | "binfmt_misc"
-            | "rpc_pipefs"
-            | "nsfs"
-            | "overlay"
-            | "squashfs"
-            | "efivarfs"
-            | "ramfs"
-    )
+// gopsutil Partitions (mountinfo): device is the mount source when it is a
+// path, else the root dir for virtual filesystems; bind mounts reuse the
+// first device seen for their block device id. /dev/mapper/* is symlink
+// resolved to /dev/dm-N and /dev/root is resolved through /sys/dev/block.
+fn parse_mountinfo(
+    content: &str,
+    resolve_mapper: impl Fn(&str) -> Option<String>,
+    resolve_root: impl Fn(&str) -> Option<String>,
+) -> Vec<MountEntry> {
+    let mut entries = Vec::new();
+    let mut seen: HashMap<String, String> = HashMap::new();
+    for line in content.lines() {
+        let Some((before, after)) = line.split_once(" - ") else {
+            continue;
+        };
+        let fields: Vec<&str> = before.split_whitespace().collect();
+        let fs_fields: Vec<&str> = after.split_whitespace().collect();
+        if fields.len() < 5 || fs_fields.len() < 2 {
+            continue;
+        }
+        let block_id = fields[2];
+        let root_dir = fields[3];
+        let mountpoint = unescape_mount(fields[4]);
+        let fstype = fs_fields[0].to_string();
+        let source = fs_fields[1];
+        let mut device = if source.starts_with('/') || root_dir == "/" {
+            source.to_string()
+        } else {
+            root_dir.to_string()
+        };
+        if let Some(first) = seen.get(block_id) {
+            device = first.clone();
+        } else {
+            seen.insert(block_id.to_string(), device.clone());
+        }
+        if device.starts_with("/dev/mapper/") {
+            if let Some(resolved) = resolve_mapper(&device) {
+                device = resolved;
+            }
+        }
+        if device == "/dev/root" {
+            if let Some(name) = resolve_root(block_id) {
+                device = format!("/dev/{name}");
+            }
+        }
+        entries.push(MountEntry {
+            device,
+            mountpoint,
+            fstype,
+        });
+    }
+    entries
 }
 
 fn parse_filesystem_entry(entry: &str) -> (String, String) {
@@ -235,7 +311,8 @@ pub fn root_mountpoint() -> String {
 fn normalize_device(value: &str) -> String {
     let name = value.trim();
     match Path::new(name).file_name().and_then(|n| n.to_str()) {
-        Some(base) if base != "." && !base.is_empty() => base.to_string(),
+        Some(base) if base != "." => base.to_string(),
+        _ if name.is_empty() || name == "." => String::new(),
         _ => name.to_string(),
     }
 }
@@ -249,14 +326,15 @@ fn find_io_device(filesystem: &str, counters: &BTreeMap<String, DiskCounter>) ->
     if target.is_empty() {
         return None;
     }
-    for name in counters.keys() {
-        if normalize_device(name) == target {
-            return Some(name.clone());
-        }
-    }
     let mut best: Option<(String, u64, u64)> = None;
     for (name, d) in counters {
-        if prefix_related(&normalize_device(name), &target) {
+        let label = normalize_device(&d.label);
+        if normalize_device(name) == target || (!label.is_empty() && label == target) {
+            return Some(name.clone());
+        }
+        if prefix_related(&normalize_device(name), &target)
+            || (!label.is_empty() && prefix_related(&label, &target))
+        {
             let bytes = d.read_bytes.saturating_add(d.write_bytes);
             let ops = d.read_count.saturating_add(d.write_count);
             if best
@@ -271,6 +349,85 @@ fn find_io_device(filesystem: &str, counters: &BTreeMap<String, DiskCounter>) ->
         }
     }
     best.map(|(n, _, _)| n)
+}
+
+// Go registerFilesystemStats key resolution: basename first, then the
+// symlink-resolved basename (device-mapper mounts like /dev/vg/lv or
+// /dev/mapper/vg-lv resolve to dm-N), then prefix/label matching. Root
+// also falls back to the FILESYSTEM setting; extra filesystems under
+// /extra-filesystems prefer the folder device. An unmapped filesystem
+// keeps its basename key instead of guessing another device.
+fn resolve_fs_key(
+    device: &str,
+    mountpoint: &str,
+    root: bool,
+    filesystem: &str,
+    counters: &BTreeMap<String, DiskCounter>,
+    resolve_link: impl Fn(&str) -> Option<String>,
+) -> String {
+    #[cfg(target_os = "windows")]
+    {
+        let _ = (mountpoint, root, filesystem, counters, &resolve_link);
+        return device.trim().to_string();
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let mut key = normalize_device(device);
+        let mut resolved_key = String::new();
+        if device.starts_with('/') {
+            if let Some(resolved) = resolve_link(device) {
+                let base = normalize_device(&resolved);
+                if base != key {
+                    resolved_key = base;
+                }
+            }
+        }
+        if root {
+            if !counters.contains_key(&key) {
+                if let Some(matched) = find_io_device(&key, counters)
+                    .or_else(|| find_io_device(&resolved_key, counters))
+                    .or_else(|| {
+                        if filesystem.is_empty() {
+                            None
+                        } else {
+                            find_io_device(filesystem, counters)
+                        }
+                    })
+                {
+                    key = matched;
+                }
+            }
+        } else if !counters.contains_key(&key) {
+            if mountpoint.starts_with("/extra-filesystems") {
+                let folder = Path::new(mountpoint)
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("");
+                let (folder_device, _) = parse_filesystem_entry(folder);
+                if !folder_device.is_empty() {
+                    if let Some(matched) = find_io_device(&folder_device, counters) {
+                        key = matched;
+                    }
+                }
+            }
+            if !counters.contains_key(&key) {
+                if let Some(matched) = find_io_device(&key, counters)
+                    .or_else(|| find_io_device(&resolved_key, counters))
+                {
+                    key = matched;
+                }
+            }
+        }
+        key
+    }
+}
+
+fn is_root_fallback(m: &MountEntry, root_mp: &str) -> bool {
+    m.mountpoint == root_mp
+        || (matches!(
+            m.mountpoint.as_str(),
+            "/etc/hosts" | "/etc/resolv.conf" | "/etc/hostname"
+        ) && m.device.starts_with("/dev"))
 }
 
 pub fn statvfs_usage(mountpoint: &str) -> Option<(u64, u64, f64, f64, f64)> {
@@ -353,6 +510,31 @@ impl DiskCollector {
         c
     }
 
+    // Register a filesystem under its resolved I/O key; false if the key
+    // is already tracked.
+    fn register_fs(
+        &mut self,
+        device: &str,
+        mountpoint: &str,
+        fstype: &str,
+        root: bool,
+        custom_name: &str,
+        filesystem: &str,
+        counters: &BTreeMap<String, DiskCounter>,
+    ) -> bool {
+        let key = resolve_fs_key(device, mountpoint, root, filesystem, counters, |d| {
+            fs::canonicalize(d).ok().map(|p| p.display().to_string())
+        });
+        if root && !counters.contains_key(&key) {
+            log::warn!("Root I/O unmapped; set FILESYSTEM device={device} mountpoint={mountpoint}");
+        }
+        if key.is_empty() || self.fs_stats.contains_key(&key) {
+            return false;
+        }
+        self.add_fs(key, mountpoint, fstype, root, custom_name);
+        true
+    }
+
     fn initialize(&mut self) {
         let counters = read_diskstats();
         let root_mp = root_mountpoint();
@@ -370,12 +552,19 @@ impl DiskCollector {
                         &normalize_device(&configured_dev),
                     )
             }) {
-                let key = find_io_device(&p.device, &counters)
-                    .unwrap_or_else(|| normalize_device(&p.device));
-                self.add_fs(key, &p.mountpoint, &p.fstype, true, &configured_name);
+                let p = p.clone();
+                self.register_fs(
+                    &p.device,
+                    &p.mountpoint,
+                    &p.fstype,
+                    true,
+                    &configured_name,
+                    &configured_dev,
+                    &counters,
+                );
                 has_root = true;
             } else if let Some(key) = find_io_device(&configured_dev, &counters) {
-                self.add_fs(key.clone(), &root_mp, "", true, &configured_name);
+                self.add_fs(key, &root_mp, "", true, &configured_name);
                 has_root = true;
             }
         }
@@ -390,40 +579,84 @@ impl DiskCollector {
                     .iter()
                     .find(|m| m.mountpoint == fs_entry || m.device.ends_with(&fs_entry))
                 {
-                    let key = find_io_device(&p.device, &counters)
-                        .unwrap_or_else(|| normalize_device(&p.device));
-                    self.add_fs(key, &p.mountpoint, &p.fstype, false, &custom);
+                    let p = p.clone();
+                    self.register_fs(
+                        &p.device,
+                        &p.mountpoint,
+                        &p.fstype,
+                        false,
+                        &custom,
+                        &configured_dev,
+                        &counters,
+                    );
                 } else if statvfs_usage(&fs_entry).is_some() {
-                    let key = normalize_device(&fs_entry);
-                    self.add_fs(key, &fs_entry, "", false, &custom);
+                    let device = normalize_device(&fs_entry);
+                    self.register_fs(
+                        &device,
+                        &fs_entry,
+                        "",
+                        false,
+                        &custom,
+                        &configured_dev,
+                        &counters,
+                    );
                 }
             }
         }
 
         for m in &mounts {
-            if !has_root && m.mountpoint == root_mp {
-                if let Some(key) = find_io_device(&m.device, &counters) {
-                    self.add_fs(key, &m.mountpoint, &m.fstype, true, "");
-                    has_root = true;
+            if !has_root && is_root_fallback(m, &root_mp) {
+                // Resolve the I/O device first; an already-tracked extra
+                // filesystem for it is promoted to root instead of guessed.
+                if let Some(key) = find_io_device(&m.device, &counters).or_else(|| {
+                    let resolved = fs::canonicalize(&m.device)
+                        .ok()
+                        .map(|p| p.display().to_string())
+                        .unwrap_or_default();
+                    find_io_device(&resolved, &counters)
+                }) {
+                    if let Some(stats) = self.fs_stats.get_mut(&key) {
+                        stats.root = true;
+                        stats.fs.root = true;
+                        stats.mountpoint = m.mountpoint.clone();
+                        stats.fs.mountpoint = m.mountpoint.clone();
+                        has_root = true;
+                    } else {
+                        has_root = self.register_fs(
+                            &key,
+                            &m.mountpoint,
+                            &m.fstype,
+                            true,
+                            "",
+                            &configured_dev,
+                            &counters,
+                        );
+                    }
                 }
             }
-            if let Some(parent) = Path::new(&m.mountpoint).parent() {
-                if parent == Path::new("/extra-filesystems") && !is_pseudo_fs(&m.fstype) {
-                    let (folder_dev, custom) = parse_filesystem_entry(
-                        Path::new(&m.mountpoint)
-                            .file_name()
-                            .and_then(|n| n.to_str())
-                            .unwrap_or(""),
-                    );
-                    let raw_dev = if m.device.trim().is_empty() {
-                        folder_dev
-                    } else {
-                        m.device.trim().to_string()
-                    };
-                    let key = find_io_device(&raw_dev, &counters)
-                        .unwrap_or_else(|| normalize_device(&raw_dev));
-                    self.add_fs(key, &m.mountpoint, &m.fstype, false, &custom);
-                }
+            // Direct children of /extra-filesystems only, including
+            // tmpfs/overlay mounts keyed by device name like Go.
+            if Path::new(&m.mountpoint).parent() == Some(Path::new("/extra-filesystems")) {
+                let (folder_dev, custom) = parse_filesystem_entry(
+                    Path::new(&m.mountpoint)
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or(""),
+                );
+                let device = if m.device.trim().is_empty() {
+                    folder_dev
+                } else {
+                    m.device.trim().to_string()
+                };
+                self.register_fs(
+                    &device,
+                    &m.mountpoint,
+                    &m.fstype,
+                    false,
+                    &custom,
+                    &configured_dev,
+                    &counters,
+                );
             }
         }
 
@@ -446,22 +679,40 @@ impl DiskCollector {
                         .find(|m| m.mountpoint == mountpoint)
                         .map(|m| m.fstype.clone())
                         .unwrap_or_default();
-                    self.add_fs(dev, &mountpoint, &fstype, false, &custom);
+                    self.register_fs(
+                        &dev,
+                        &mountpoint,
+                        &fstype,
+                        false,
+                        &custom,
+                        &configured_dev,
+                        &counters,
+                    );
                 }
             }
         }
 
         if !has_root {
-            let key = counters
+            // Last resort only when no root partition was identified at
+            // all (e.g. ZFS dataset names unrelated to disk names).
+            let mut key = counters
                 .iter()
-                .max_by_key(|(_, d)| {
+                .max_by(|(an, a), (bn, b)| {
                     (
-                        d.read_bytes.saturating_add(d.write_bytes),
-                        d.read_count.saturating_add(d.write_count),
+                        a.read_bytes.saturating_add(a.write_bytes),
+                        a.read_count.saturating_add(a.write_count),
                     )
+                        .cmp(&(
+                            b.read_bytes.saturating_add(b.write_bytes),
+                            b.read_count.saturating_add(b.write_count),
+                        ))
+                        .then_with(|| bn.cmp(an))
                 })
                 .map(|(n, _)| n.clone())
-                .unwrap_or_else(|| "root".to_string());
+                .unwrap_or_else(|| normalize_device(&root_mp));
+            if self.fs_stats.contains_key(&key) {
+                key = "root".to_string();
+            }
             let fstype = mounts
                 .iter()
                 .find(|m| m.mountpoint == root_mp)
@@ -501,10 +752,10 @@ impl DiskCollector {
         self.fs_names.clear();
         let now = Instant::now();
         for (key, stats) in self.fs_stats.iter_mut() {
-            if let Some(d) = counters.get(key).copied() {
+            if let Some(d) = counters.get(key).cloned() {
                 stats.fs.total_read = d.read_bytes;
                 stats.fs.total_write = d.write_bytes;
-                let mut snap = d;
+                let mut snap = d.clone();
                 snap.at = Some(now);
                 self.baseline.insert(key.clone(), snap);
                 self.fs_names.push(key.clone());
@@ -591,24 +842,24 @@ impl DiskCollector {
         let now = Instant::now();
         let prev_map = self.disk_prev.entry(cache_time_ms).or_default();
         for name in self.fs_names.clone() {
-            let Some(d) = counters.get(&name).copied() else {
+            let Some(d) = counters.get(&name).cloned() else {
                 continue;
             };
-            let prev = if let Some(p) = prev_map.get(&name).copied() {
+            let prev = if let Some(p) = prev_map.get(&name).cloned() {
                 p
-            } else if let Some(p) = self.baseline.get(&name).copied() {
+            } else if let Some(p) = self.baseline.get(&name).cloned() {
                 p
             } else {
-                d
+                d.clone()
             };
             let first_sample = !prev_map.contains_key(&name);
             let ms_elapsed = prev
                 .at
                 .map(|t| now.duration_since(t).as_millis() as u64)
                 .unwrap_or(0);
-            let mut snap = d;
+            let mut snap = d.clone();
             snap.at = Some(now);
-            prev_map.insert(name.clone(), snap);
+            prev_map.insert(name.clone(), snap.clone());
             if ms_elapsed < 100 || (first_sample && ms_elapsed < cache_time_ms as u64 / 2) {
                 continue;
             }
@@ -684,5 +935,114 @@ impl DiskCollector {
             result.extra.insert(key, stats.fs.clone());
         }
         result
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn counters(names: &[(&str, &str)]) -> BTreeMap<String, DiskCounter> {
+        names
+            .iter()
+            .map(|(name, label)| {
+                (
+                    name.to_string(),
+                    DiskCounter {
+                        label: label.to_string(),
+                        read_bytes: 100,
+                        ..Default::default()
+                    },
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn mountinfo_resolves_mapper_and_root() {
+        let content = "\
+36 35 253:0 / / rw,relatime shared:1 - ext4 /dev/mapper/ubuntu--vg-ubuntu--lv rw,errors=remount-ro
+37 36 8:1 / /boot rw,relatime shared:2 - ext4 /dev/root rw
+38 36 0:32 / /extra-filesystems/cache rw,nosuid shared:3 - tmpfs tmpfs rw,size=1024k
+39 36 0:33 / /extra-filesystems/docker rw,relatime shared:4 - overlay overlay rw
+40 36 253:0 /var/lib/docker /extra-filesystems/bind rw,relatime shared:5 - ext4 /dev/mapper/ubuntu--vg-ubuntu--lv rw
+";
+        let mounts = parse_mountinfo(
+            content,
+            |_| Some("/dev/dm-0".to_string()),
+            |id| (id == "8:1").then(|| "sda1".to_string()),
+        );
+        assert_eq!(mounts[0].device, "/dev/dm-0");
+        assert_eq!(mounts[1].device, "/dev/sda1");
+        assert_eq!(mounts[2].device, "tmpfs");
+        assert_eq!(mounts[3].device, "overlay");
+        // bind mount reuses first device for the block id, then resolves
+        assert_eq!(mounts[4].device, "/dev/dm-0");
+    }
+
+    #[test]
+    fn root_key_resolves_symlink_and_label() {
+        let c = counters(&[("dm-0", "ubuntu--vg-ubuntu--lv"), ("sda", "")]);
+        // /dev/vg/lv -> /dev/dm-0 via symlink chain
+        let key = resolve_fs_key("/dev/ubuntu-vg/ubuntu-lv", "/", true, "", &c, |_| {
+            Some("/dev/dm-0".to_string())
+        });
+        assert_eq!(key, "dm-0");
+        // symlink target unavailable (confined container): dm label matches
+        let key = resolve_fs_key(
+            "/dev/mapper/ubuntu--vg-ubuntu--lv",
+            "/",
+            true,
+            "",
+            &c,
+            |_| None,
+        );
+        assert_eq!(key, "dm-0");
+        // unmapped root keeps its basename, no most-active guessing here
+        let key = resolve_fs_key("/dev/nvme9n1p2", "/", true, "", &c, |_| None);
+        assert_eq!(key, "nvme9n1p2");
+    }
+
+    #[test]
+    fn extra_tmpfs_overlay_keyed_by_device() {
+        let c = counters(&[("sda", "")]);
+        for device in ["tmpfs", "overlay"] {
+            let key = resolve_fs_key(
+                device,
+                "/extra-filesystems/cache",
+                false,
+                "",
+                &c,
+                |_| None,
+            );
+            assert_eq!(key, device);
+        }
+        // folder device wins over an unmapped mapper path, like Go
+        let key = resolve_fs_key(
+            "/dev/mapper/luks-1234",
+            "/extra-filesystems/sda__Archive",
+            false,
+            "",
+            &c,
+            |_| None,
+        );
+        assert_eq!(key, "sda");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlink_fixture_resolves_to_dm() {
+        let dir = tempfile::tempdir().unwrap();
+        let dm = dir.path().join("dm-0");
+        std::fs::write(&dm, b"").unwrap();
+        let mapper = dir.path().join("mapper");
+        std::fs::create_dir(&mapper).unwrap();
+        std::os::unix::fs::symlink(&dm, mapper.join("ubuntu--vg-ubuntu--lv")).unwrap();
+        let device = mapper.join("ubuntu--vg-ubuntu--lv");
+        let c = counters(&[("dm-0", "")]);
+        let key = resolve_fs_key(device.to_str().unwrap(), "/", true, "", &c, |d| {
+            fs::canonicalize(d).ok().map(|p| p.display().to_string())
+        });
+        assert_eq!(key, "dm-0");
     }
 }
