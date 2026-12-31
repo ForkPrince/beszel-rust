@@ -31,13 +31,28 @@ pub mod wifi_linux;
 use std::time::Duration;
 
 /// Run a command with a timeout, returning captured output and success status.
+/// kill_on_drop ensures a timed-out child (e.g. smartctl hung on a dying
+/// disk) is killed instead of orphaned, matching Go's CommandContext.
 pub async fn run_command(
     program: &str,
     args: &[&str],
     timeout: Duration,
 ) -> Result<(String, String, bool), std::io::Error> {
+    let (stdout, stderr, code) = run_command_with_status(program, args, timeout).await?;
+    Ok((stdout, stderr, code == Some(0)))
+}
+
+/// Like run_command, but returns the exit code: smartctl reports device
+/// problems (including standby) through its exit-status bitmask while
+/// still printing JSON, so callers need the code, not just success.
+pub async fn run_command_with_status(
+    program: &str,
+    args: &[&str],
+    timeout: Duration,
+) -> Result<(String, String, Option<i32>), std::io::Error> {
     use tokio::process::Command;
     let child = Command::new(program)
+        .kill_on_drop(true)
         .args(args)
         .env("LC_ALL", "C")
         .stdin(std::process::Stdio::null())
@@ -48,7 +63,7 @@ pub async fn run_command(
         Ok(Ok(output)) => Ok((
             String::from_utf8_lossy(&output.stdout).to_string(),
             String::from_utf8_lossy(&output.stderr).to_string(),
-            output.status.success(),
+            output.status.code(),
         )),
         Ok(Err(e)) => Err(e),
         Err(_) => Err(std::io::Error::new(

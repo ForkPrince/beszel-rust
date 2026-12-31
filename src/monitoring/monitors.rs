@@ -1103,6 +1103,7 @@ async fn monitor_icmp_exec(target: &str, is_v6: bool) -> Result<i64, String> {
     let output = tokio::time::timeout(
         Duration::from_secs(3),
         tokio::process::Command::new(program)
+            .kill_on_drop(true)
             .args(&args)
             .env("LC_ALL", "C")
             .stdin(std::process::Stdio::null())

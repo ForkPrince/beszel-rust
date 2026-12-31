@@ -186,6 +186,7 @@ async fn run_pkg_command(
     args: &[&str],
 ) -> Result<String, String> {
     let mut cmd = tokio::process::Command::new(name);
+    cmd.kill_on_drop(true);
     cmd.args(args).env("LC_ALL", "C");
     for (k, v) in env {
         cmd.env(k, v);
