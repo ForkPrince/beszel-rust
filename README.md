@@ -95,7 +95,6 @@ cargo test
 
 ## Known limits
 
-- Hubs older than 0.12 expect the legacy JSON one-shot payload. This agent logs a warning and sends CBOR instead.
 - `BESZEL_AGENT_ALL_PROXY` and `ALL_PROXY` are not supported.
 
 ## License
