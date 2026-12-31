@@ -6,7 +6,7 @@
 //! WebSocket connection and falls back to SSH whenever it is unavailable.
 
 use crate::agent::Agent;
-use crate::config::{get_env, get_hub_headers, get_token};
+use crate::config::{get_env, get_hub_headers, get_token, tcp_bind_addr};
 use crate::health;
 use crate::wire::{
     self, AgentResponse, FingerprintRequest, FingerprintResponse, HubRequest, ResponsePayload,
@@ -294,12 +294,9 @@ pub async fn start_ssh_server_with_state(
         #[cfg(not(unix))]
         unreachable!()
     } else {
-        // Go accepts ":45876" (all interfaces); Rust's resolver does not
-        // accept an empty host, so normalize it to the dual-stack wildcard.
-        let bind_addr = match options.addr.strip_prefix(':') {
-            Some(port) => format!("[::]:{port}"),
-            None => options.addr.clone(),
-        };
+        // NETWORK=tcp4/tcp6 binds that family; unknown networks fail
+        // startup like Go net.Listen.
+        let bind_addr = tcp_bind_addr(&options.network, &options.addr)?;
         let listener = match TcpListener::bind(&bind_addr).await {
             Ok(listener) => listener,
             Err(_) if bind_addr.starts_with("[::]:") => {
@@ -724,12 +721,12 @@ fn build_tls_config() -> Result<Arc<rustls::ClientConfig>, String> {
             .map_err(|e| format!("read CA_CERT_FILE {ca_cert_file:?}: {e}"))?;
         let mut reader = std::io::BufReader::new(&pem[..]);
         let mut added = 0usize;
-        for cert in rustls_pemfile::certs(&mut reader) {
-            let cert = cert.map_err(|e| format!("parse CA_CERT_FILE {ca_cert_file:?}: {e}"))?;
-            roots
-                .add(cert)
-                .map_err(|e| format!("parse CA_CERT_FILE {ca_cert_file:?}: {e}"))?;
-            added += 1;
+        // Go AppendCertsFromPEM skips garbage/bad blocks and succeeds
+        // if at least one certificate was added.
+        for cert in rustls_pemfile::certs(&mut reader).flatten() {
+            if roots.add(cert).is_ok() {
+                added += 1;
+            }
         }
         if added == 0 {
             return Err(format!(
@@ -828,11 +825,18 @@ fn parse_socks_proxy(raw: &str) -> Option<SocksProxy> {
     })
 }
 
-fn all_proxy() -> Option<SocksProxy> {
-    let raw = ["BESZEL_AGENT_ALL_PROXY", "ALL_PROXY", "all_proxy"]
+fn all_proxy() -> Result<Option<SocksProxy>, String> {
+    let Some(raw) = ["BESZEL_AGENT_ALL_PROXY", "ALL_PROXY", "all_proxy"]
         .iter()
-        .find_map(|name| std::env::var(name).ok().filter(|v| !v.is_empty()))?;
+        .find_map(|name| std::env::var(name).ok().filter(|v| !v.is_empty()))
+    else {
+        return Ok(None);
+    };
+    // Go x/net/proxy errors on non-socks5 schemes instead of dialing
+    // directly.
     parse_socks_proxy(&raw)
+        .map(Some)
+        .ok_or_else(|| "proxy: unknown scheme or invalid ALL_PROXY".to_string())
 }
 
 fn no_proxy_bypass(host: &str, list: &str) -> bool {
@@ -1011,8 +1015,10 @@ async fn dial_hub(url: &url::Url) -> Result<tokio::net::TcpStream, String> {
         "wss" | "https" => 443,
         _ => 80,
     });
-    if let Some(proxy) = all_proxy() {
-        if !proxy_bypassed(host) {
+    // NO_PROXY bypass wins before proxy scheme validation, like
+    // Go x/net/proxy per-host dialer.
+    if !proxy_bypassed(host) {
+        if let Some(proxy) = all_proxy()? {
             return socks5_connect(&proxy, host, port).await;
         }
     }

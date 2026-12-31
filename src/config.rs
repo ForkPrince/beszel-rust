@@ -290,6 +290,37 @@ pub fn get_network(addr: &str) -> String {
     }
 }
 
+/// Resolve the TCP bind address for NETWORK, like Go net.Listen:
+/// tcp/tcp4/tcp6/unix are valid, anything else fails startup.
+pub fn tcp_bind_addr(network: &str, addr: &str) -> Result<String, String> {
+    let port = addr.rsplit(':').next().unwrap_or("");
+    match network {
+        "tcp" => Ok(match addr.strip_prefix(':') {
+            Some(port) => format!("[::]:{port}"),
+            None => addr.to_string(),
+        }),
+        "tcp4" => {
+            if addr.starts_with(':') || addr.is_empty() {
+                Ok(format!("0.0.0.0:{port}"))
+            } else if addr.starts_with('[') {
+                Err(format!("listen tcp4: address {addr}: not an IPv4 address"))
+            } else {
+                Ok(addr.to_string())
+            }
+        }
+        "tcp6" => {
+            if addr.starts_with(':') || addr.is_empty() {
+                Ok(format!("[::]:{port}"))
+            } else if addr.starts_with('[') {
+                Ok(addr.to_string())
+            } else {
+                Err(format!("listen tcp6: address {addr}: not an IPv6 address"))
+            }
+        }
+        other => Err(format!("listen {other}: unknown network")),
+    }
+}
+
 pub fn get_token() -> Result<String, String> {
     if let Some(token) = get_env("TOKEN") {
         if !token.is_empty() {
@@ -338,7 +369,7 @@ pub fn get_hub_headers() -> Result<Vec<(String, String)>, String> {
         };
         let name = name.trim();
         let value = value.trim();
-        if !valid_header_name(name) || value.contains(['\r', '\n', '\0']) {
+        if !valid_header_name(name) || !valid_header_value(value) {
             return Err(format!(
                 "invalid HUB_HEADERS: entry {} is not a valid 'Name: value' pair",
                 i + 1
@@ -347,6 +378,14 @@ pub fn get_hub_headers() -> Result<Vec<(String, String)>, String> {
         headers.push((name.to_string(), value.to_string()));
     }
     Ok(headers)
+}
+
+/// Go httpguts.ValidHeaderFieldValue: HTAB, space, visible ASCII and
+/// obs-text only.
+fn valid_header_value(value: &str) -> bool {
+    value
+        .chars()
+        .all(|c| c == '\t' || c == ' ' || ('\u{21}'..='\u{7e}').contains(&c) || ('\u{80}'..='\u{ff}').contains(&c))
 }
 
 fn valid_header_name(name: &str) -> bool {
@@ -468,4 +507,23 @@ mod tests {
         assert_eq!(get_address("/tmp/agent.sock"), "/tmp/agent.sock");
         assert_eq!(get_network("/tmp/agent.sock"), "unix");
     }
+    #[test]
+    fn network_bind_validation() {
+        assert_eq!(tcp_bind_addr("tcp", ":45876").unwrap(), "[::]:45876");
+        assert_eq!(tcp_bind_addr("tcp4", ":45876").unwrap(), "0.0.0.0:45876");
+        assert_eq!(tcp_bind_addr("tcp6", ":45876").unwrap(), "[::]:45876");
+        assert_eq!(tcp_bind_addr("tcp4", "127.0.0.1:1").unwrap(), "127.0.0.1:1");
+        assert!(tcp_bind_addr("tcp4", "[::1]:1").is_err());
+        assert!(tcp_bind_addr("tcp6", "127.0.0.1:1").is_err());
+        assert!(tcp_bind_addr("tcpx", ":45876").is_err());
+        assert!(tcp_bind_addr("udp", ":45876").is_err());
+    }
+
+    #[test]
+    fn hub_header_value_validation() {
+        assert!(valid_header_value("abc def"));
+        assert!(!valid_header_value("a\u{1}b"));
+        assert!(!valid_header_value("a\u{7f}b"));
+    }
+
 }

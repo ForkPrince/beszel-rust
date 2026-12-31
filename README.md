@@ -95,7 +95,7 @@ cargo test
 
 ## Known limits
 
-- `BESZEL_AGENT_ALL_PROXY` and `ALL_PROXY` are not supported.
+- `BESZEL_AGENT_ALL_PROXY` / `ALL_PROXY` support `socks5://` and `socks5h://` proxies for the hub WebSocket connection.
 
 ## License
 
