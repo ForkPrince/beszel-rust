@@ -402,19 +402,401 @@ fn parse_device_spec(spec: &str) -> (String, String) {
     }
 }
 
+fn smart_sysfs_root() -> std::path::PathBuf {
+    std::env::var("BESZEL_SMART_SYSFS_ROOT")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|_| std::path::PathBuf::from("/sys"))
+}
+
+fn read_trimmed(path: &std::path::Path) -> Option<String> {
+    std::fs::read_to_string(path)
+        .ok()
+        .map(|content| content.trim().to_string())
+}
+
+fn is_numbered_block_name(name: &str, prefix: &str) -> bool {
+    match name.strip_prefix(prefix) {
+        Some(suffix) => !suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_digit()),
+        None => false,
+    }
+}
+
+fn parse_hex_or_dec_byte(value: &str) -> Option<u8> {
+    let value = value.trim();
+    if value.is_empty() {
+        return None;
+    }
+    if let Some(hex) = value
+        .strip_prefix("0x")
+        .or_else(|| value.strip_prefix("0X"))
+    {
+        u8::from_str_radix(hex, 16).ok()
+    } else {
+        value.parse::<u8>().ok()
+    }
+}
+
+fn block_capacity_bytes(root: &std::path::Path, class_block: bool, name: &str) -> u64 {
+    let size_path = if class_block {
+        root.join("class/block").join(name).join("size")
+    } else {
+        root.join("block").join(name).join("size")
+    };
+    read_trimmed(&size_path)
+        .and_then(|value| value.parse::<u64>().ok())
+        .filter(|sectors| *sectors != 0)
+        .map(|sectors| sectors.saturating_mul(512))
+        .unwrap_or(0)
+}
+
+fn scan_emmc_devices(root: &std::path::Path) -> Vec<String> {
+    let block_dir = root.join("class/block");
+    let Ok(entries) = std::fs::read_dir(&block_dir) else {
+        return Vec::new();
+    };
+    let mut devices = Vec::new();
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if !is_numbered_block_name(&name, "mmcblk") {
+            continue;
+        }
+        let device_dir = block_dir.join(&name).join("device");
+        let has_health = std::fs::read_dir(&device_dir)
+            .map(|entries| {
+                entries.flatten().any(|entry| {
+                    matches!(
+                        entry.file_name().to_string_lossy().as_ref(),
+                        "pre_eol_info"
+                            | "life_time"
+                            | "device_life_time_est_typ_a"
+                            | "device_life_time_est_typ_b"
+                    )
+                })
+            })
+            .unwrap_or(false);
+        if has_health {
+            devices.push(format!("/dev/{name}"));
+        }
+    }
+    devices.sort();
+    devices
+}
+
+fn emmc_smart_status(pre_eol: u8) -> &'static str {
+    match pre_eol {
+        0x01 => "PASSED",
+        0x02 => "WARNING",
+        0x03 => "FAILED",
+        _ => "UNKNOWN",
+    }
+}
+
+fn emmc_pre_eol_string(pre_eol: u8) -> String {
+    match pre_eol {
+        0x01 => "0x01 (normal)".to_string(),
+        0x02 => "0x02 (warning)".to_string(),
+        0x03 => "0x03 (urgent)".to_string(),
+        _ => format!("0x{pre_eol:02x}"),
+    }
+}
+
+fn emmc_life_time_string(value: u8) -> String {
+    match value {
+        0 => "0x00 (not reported)".to_string(),
+        0x01..=0x0a => format!("0x{value:02x} ({}-{}% used)", (value - 1) * 10, value * 10),
+        0x0b => "0x0b (>100% used)".to_string(),
+        _ => format!("0x{value:02x}"),
+    }
+}
+
+fn read_emmc_smart_data(root: &std::path::Path, path: &str) -> Option<(String, SmartData)> {
+    let base = std::path::Path::new(path).file_name()?.to_string_lossy();
+    if !is_numbered_block_name(&base, "mmcblk") {
+        return None;
+    }
+    let device_dir = root.join("class/block").join(base.as_ref()).join("device");
+    let pre_eol = read_trimmed(&device_dir.join("pre_eol_info"))
+        .and_then(|value| parse_hex_or_dec_byte(&value));
+    let life = match read_trimmed(&device_dir.join("life_time")) {
+        Some(content) => {
+            let fields: Vec<&str> = content.split_whitespace().collect();
+            if fields.len() >= 2 {
+                let a = parse_hex_or_dec_byte(fields[0]);
+                let b = parse_hex_or_dec_byte(fields[1]);
+                if a.is_some() || b.is_some() {
+                    Some((a.unwrap_or(0), b.unwrap_or(0)))
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        }
+        None => {
+            let a = read_trimmed(&device_dir.join("device_life_time_est_typ_a"))
+                .and_then(|value| parse_hex_or_dec_byte(&value));
+            let b = read_trimmed(&device_dir.join("device_life_time_est_typ_b"))
+                .and_then(|value| parse_hex_or_dec_byte(&value));
+            if a.is_some() || b.is_some() {
+                Some((a.unwrap_or(0), b.unwrap_or(0)))
+            } else {
+                None
+            }
+        }
+    };
+    if pre_eol.is_none() && life.is_none() {
+        return None;
+    }
+    let pre_eol = pre_eol.unwrap_or(0);
+    let (life_a, life_b) = life.unwrap_or((0, 0));
+    let serial = read_trimmed(&device_dir.join("serial")).unwrap_or_default();
+    let dev_path = format!("/dev/{base}");
+    let key = if serial.is_empty() {
+        dev_path.clone()
+    } else {
+        serial.clone()
+    };
+    let attribute = |name: &str, raw_value: u64, raw_string: String| SmartAttribute {
+        name: name.to_string(),
+        raw_value,
+        raw_string,
+        ..Default::default()
+    };
+    Some((
+        key,
+        SmartData {
+            model_name: read_trimmed(&device_dir.join("name")).unwrap_or_default(),
+            serial_number: serial,
+            firmware_version: read_trimmed(&device_dir.join("prv")).unwrap_or_default(),
+            capacity: block_capacity_bytes(root, true, &base),
+            smart_status: emmc_smart_status(pre_eol).to_string(),
+            disk_name: dev_path,
+            disk_type: "emmc".to_string(),
+            temperature: 0,
+            attributes: vec![
+                attribute("PreEOLInfo", pre_eol as u64, emmc_pre_eol_string(pre_eol)),
+                attribute(
+                    "DeviceLifeTimeEstA",
+                    life_a as u64,
+                    emmc_life_time_string(life_a),
+                ),
+                attribute(
+                    "DeviceLifeTimeEstB",
+                    life_b as u64,
+                    emmc_life_time_string(life_b),
+                ),
+            ],
+        },
+    ))
+}
+
+fn scan_mdraid_devices(root: &std::path::Path) -> Vec<String> {
+    let block_dir = root.join("block");
+    let Ok(entries) = std::fs::read_dir(&block_dir) else {
+        return Vec::new();
+    };
+    let mut devices = Vec::new();
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if is_numbered_block_name(&name, "md")
+            && block_dir.join(&name).join("md/array_state").exists()
+        {
+            devices.push(format!("/dev/{name}"));
+        }
+    }
+    devices.sort();
+    devices
+}
+
+#[derive(Default)]
+struct MdraidHealth {
+    level: String,
+    array_state: String,
+    degraded: u64,
+    faulty_disks: u64,
+    populated_disks: u64,
+    raid_disks: u64,
+    sync_action: String,
+    sync_completed: String,
+    sync_speed: String,
+    mismatch_cnt: u64,
+    capacity: u64,
+}
+
+fn mdraid_smart_status(health: &MdraidHealth) -> &'static str {
+    let state = health.array_state.trim().to_ascii_lowercase();
+    if matches!(state.as_str(), "inactive" | "faulty" | "broken" | "stopped") {
+        return "FAILED";
+    }
+    let sync_action = health.sync_action.trim().to_ascii_lowercase();
+    if matches!(sync_action.as_str(), "resync" | "recover" | "reshape") {
+        return "WARNING";
+    }
+    if health.faulty_disks > 0 {
+        return "FAILED";
+    }
+    if health.degraded > 0 {
+        let sparse = health.populated_disks != 0
+            && health.raid_disks > health.populated_disks
+            && health.raid_disks - health.populated_disks > health.populated_disks;
+        let redundant_mirror = health.level.trim().eq_ignore_ascii_case("raid1")
+            && health.degraded < health.raid_disks
+            && health.raid_disks - health.degraded >= 2;
+        if sparse || redundant_mirror {
+            return "WARNING";
+        }
+        return "FAILED";
+    }
+    if health.mismatch_cnt > 0 {
+        return "WARNING";
+    }
+    if matches!(
+        state.as_str(),
+        "clean" | "active" | "active-idle" | "write-pending" | "read-auto" | "readonly"
+    ) {
+        return "PASSED";
+    }
+    "UNKNOWN"
+}
+
+fn read_mdraid_smart_data(root: &std::path::Path, path: &str) -> Option<(String, SmartData)> {
+    let base = std::path::Path::new(path).file_name()?.to_string_lossy();
+    if !is_numbered_block_name(&base, "md") {
+        return None;
+    }
+    let md_dir = root.join("block").join(base.as_ref()).join("md");
+    let array_state = read_trimmed(&md_dir.join("array_state"))?;
+    let read_u64 = |name: &str| {
+        read_trimmed(&md_dir.join(name))
+            .and_then(|value| value.parse::<u64>().ok())
+            .unwrap_or(0)
+    };
+    let mut faulty_disks = 0;
+    let mut populated_disks = 0;
+    if let Ok(entries) = std::fs::read_dir(&md_dir) {
+        for entry in entries.flatten() {
+            if entry.file_name().to_string_lossy().starts_with("dev-") {
+                populated_disks += 1;
+                let state = read_trimmed(&entry.path().join("state")).unwrap_or_default();
+                if state.contains("faulty") {
+                    faulty_disks += 1;
+                }
+            }
+        }
+    }
+    let health = MdraidHealth {
+        level: read_trimmed(&md_dir.join("level")).unwrap_or_default(),
+        array_state,
+        degraded: read_u64("degraded"),
+        faulty_disks,
+        populated_disks,
+        raid_disks: read_u64("raid_disks"),
+        sync_action: read_trimmed(&md_dir.join("sync_action")).unwrap_or_default(),
+        sync_completed: read_trimmed(&md_dir.join("sync_completed")).unwrap_or_default(),
+        sync_speed: read_trimmed(&md_dir.join("sync_speed")).unwrap_or_default(),
+        mismatch_cnt: read_u64("mismatch_cnt"),
+        capacity: block_capacity_bytes(root, false, &base),
+    };
+    let mut attributes = Vec::new();
+    for (name, value) in [
+        ("ArrayState", health.array_state.as_str()),
+        ("RaidLevel", health.level.as_str()),
+    ] {
+        if !value.is_empty() {
+            attributes.push(SmartAttribute {
+                name: name.to_string(),
+                raw_string: value.to_string(),
+                ..Default::default()
+            });
+        }
+    }
+    for (name, value) in [
+        ("RaidDisks", health.raid_disks),
+        ("Degraded", health.degraded),
+        ("FaultyDisks", health.faulty_disks),
+    ] {
+        if value > 0 {
+            attributes.push(SmartAttribute {
+                name: name.to_string(),
+                raw_value: value,
+                ..Default::default()
+            });
+        }
+    }
+    for (name, value) in [
+        ("SyncAction", health.sync_action.as_str()),
+        ("SyncCompleted", health.sync_completed.as_str()),
+        ("SyncSpeed", health.sync_speed.as_str()),
+    ] {
+        if !value.is_empty() {
+            attributes.push(SmartAttribute {
+                name: name.to_string(),
+                raw_string: value.to_string(),
+                ..Default::default()
+            });
+        }
+    }
+    if health.mismatch_cnt > 0 {
+        attributes.push(SmartAttribute {
+            name: "MismatchCount".to_string(),
+            raw_value: health.mismatch_cnt,
+            ..Default::default()
+        });
+    }
+    let model = if health.level.is_empty() {
+        "Linux MD RAID".to_string()
+    } else {
+        format!("Linux MD RAID ({})", health.level)
+    };
+    Some((
+        format!("mdraid:{base}"),
+        SmartData {
+            model_name: model,
+            serial_number: String::new(),
+            firmware_version: String::new(),
+            capacity: health.capacity,
+            smart_status: mdraid_smart_status(&health).to_string(),
+            disk_name: format!("/dev/{base}"),
+            disk_type: "mdraid".to_string(),
+            temperature: 0,
+            attributes,
+        },
+    ))
+}
+
+fn scan_sysfs_smart_devices(root: &std::path::Path) -> Vec<(String, String)> {
+    let mut devices: Vec<(String, String)> = scan_emmc_devices(root)
+        .into_iter()
+        .map(|path| (path, "emmc".to_string()))
+        .collect();
+    devices.extend(
+        scan_mdraid_devices(root)
+            .into_iter()
+            .map(|path| (path, "mdraid".to_string())),
+    );
+    devices
+}
+
 impl SmartManager {
     pub async fn refresh(&mut self) -> (bool, Result<(), String>) {
+        let sysfs_root = smart_sysfs_root();
+        let sysfs_devices = scan_sysfs_smart_devices(&sysfs_root);
         if !self.warned_missing_smartctl && smartctl_path().is_none() {
             self.warned_missing_smartctl = true;
+            let collecting = if sysfs_devices.is_empty() {
+                "none"
+            } else {
+                "\"eMMC/mdraid only\""
+            };
             log::info!(
-                "smartctl not found. Install smartmontools or use the henrygd/beszel-agent:alpine image for SMART collecting=none err=exec: \"smartctl\": executable file not found in $PATH"
+                "smartctl not found. Install smartmontools or use the henrygd/beszel-agent:alpine image for SMART collecting={collecting} err=exec: \"smartctl\": executable file not found in $PATH"
             );
         }
         let mut configured = Vec::new();
         if let Some(raw) = get_env("SMART_DEVICES") {
             if raw.trim().is_empty() {
                 self.data.clear();
-                return (true, Ok(()));
+                return (false, Err("no valid SMART data found".to_string()));
             }
             let separator = get_env("SMART_DEVICES_SEPARATOR")
                 .filter(|v| !v.is_empty())
@@ -430,7 +812,7 @@ impl SmartManager {
         }
         let mut scan_complete = true;
         let mut devices = Vec::new();
-        if configured.is_empty() {
+        if configured.is_empty() && smartctl_path().is_some() {
             match run_command(
                 "smartctl",
                 &["--scan-open", "--json"],
@@ -478,6 +860,11 @@ impl SmartManager {
         } else {
             devices = configured;
         }
+        for device in sysfs_devices {
+            if !devices.contains(&device) {
+                devices.push(device);
+            }
+        }
 
         let mut data = BTreeMap::new();
         let mut complete = scan_complete;
@@ -491,6 +878,22 @@ impl SmartManager {
             .unwrap_or_default();
         for (path, dtype) in devices {
             if excluded.contains(&path) {
+                continue;
+            }
+            if dtype == "emmc" || dtype == "mmc" || dtype == "mdraid" {
+                let result = if dtype == "mdraid" {
+                    read_mdraid_smart_data(&sysfs_root, &path)
+                } else {
+                    read_emmc_smart_data(&sysfs_root, &path)
+                };
+                match result {
+                    Some((key, parsed)) => {
+                        if !data.contains_key(&key) {
+                            data.insert(key, parsed);
+                        }
+                    }
+                    None => complete = false,
+                }
                 continue;
             }
             let mut args: Vec<&str> = vec!["-a", "-j", "--nocheck=standby"];
@@ -526,5 +929,71 @@ impl SmartManager {
 
     pub fn current_data(&self) -> BTreeMap<String, SmartData> {
         self.data.clone()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn write(path: &std::path::Path, content: &str) {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, content).unwrap();
+    }
+
+    #[test]
+    fn emmc_sysfs_health() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let device = root.join("class/block/mmcblk0/device");
+        write(&device.join("pre_eol_info"), "0x02\n");
+        write(&device.join("life_time"), "0x03 0x0b\n");
+        write(&device.join("name"), "MMC32G\n");
+        write(&device.join("serial"), "0x1234abcd\n");
+        write(&device.join("prv"), "0x8\n");
+        write(&root.join("class/block/mmcblk0/size"), "61071360\n");
+        write(
+            &root.join("class/block/mmcblk0p1/device/pre_eol_info"),
+            "0x01\n",
+        );
+        assert_eq!(scan_emmc_devices(root), vec!["/dev/mmcblk0"]);
+        let (key, data) = read_emmc_smart_data(root, "/dev/mmcblk0").unwrap();
+        assert_eq!(key, "0x1234abcd");
+        assert_eq!(data.model_name, "MMC32G");
+        assert_eq!(data.capacity, 61071360 * 512);
+        assert_eq!(data.smart_status, "WARNING");
+        assert_eq!(data.disk_type, "emmc");
+        assert_eq!(data.attributes[0].raw_string, "0x02 (warning)");
+        assert_eq!(data.attributes[1].raw_string, "0x03 (20-30% used)");
+        assert_eq!(data.attributes[2].raw_string, "0x0b (>100% used)");
+    }
+
+    #[test]
+    fn mdraid_sysfs_health() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let md = root.join("block/md0/md");
+        write(&md.join("array_state"), "clean\n");
+        write(&md.join("level"), "raid1\n");
+        write(&md.join("raid_disks"), "2\n");
+        write(&md.join("degraded"), "0\n");
+        write(&md.join("sync_action"), "idle\n");
+        write(&md.join("dev-sda1/state"), "in_sync\n");
+        write(&md.join("dev-sdb1/state"), "in_sync\n");
+        write(&root.join("block/md0/size"), "1953125000\n");
+        assert_eq!(scan_mdraid_devices(root), vec!["/dev/md0"]);
+        let (key, data) = read_mdraid_smart_data(root, "/dev/md0").unwrap();
+        assert_eq!(key, "mdraid:md0");
+        assert_eq!(data.model_name, "Linux MD RAID (raid1)");
+        assert_eq!(data.capacity, 1953125000 * 512);
+        assert_eq!(data.smart_status, "PASSED");
+        assert_eq!(data.disk_type, "mdraid");
+        write(&md.join("dev-sdb1/state"), "faulty\n");
+        let (_, data) = read_mdraid_smart_data(root, "/dev/md0").unwrap();
+        assert_eq!(data.smart_status, "FAILED");
+        assert!(data
+            .attributes
+            .iter()
+            .any(|attr| attr.name == "FaultyDisks" && attr.raw_value == 1));
     }
 }

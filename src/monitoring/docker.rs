@@ -1,4 +1,4 @@
-use crate::config::{bytes_to_megabytes, get_env, parse_duration, round_two};
+use crate::config::{bytes_to_megabytes, get_env, http_client, parse_duration, round_two};
 use crate::monitoring::wildcard_match;
 use crate::wire::ContainerStats;
 use serde::Deserialize;
@@ -316,7 +316,7 @@ impl DockerManager {
         let updates = self.image_updates.clone();
         let running = self.image_updates_running.clone();
         tokio::spawn(async move {
-            let client = reqwest::Client::new();
+            let client = http_client();
             // Limit auxiliary requests: check sequentially in one task.
             for (key, parsed, image) in pending {
                 let available = check_image_update(&endpoint, timeout, &client, &parsed, &image)

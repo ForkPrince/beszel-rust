@@ -15,6 +15,40 @@ pub fn env_bool(key: &str) -> bool {
     get_env(key).map(|v| v == "true").unwrap_or(false)
 }
 
+pub fn http_client_builder() -> reqwest::ClientBuilder {
+    let mut builder = reqwest::Client::builder().no_proxy();
+    let no_proxy = ["NO_PROXY", "no_proxy"]
+        .iter()
+        .find_map(|name| env::var(name).ok().filter(|v| !v.is_empty()))
+        .and_then(|value| reqwest::NoProxy::from_string(&value));
+    for (names, https) in [
+        (["HTTP_PROXY", "http_proxy"], false),
+        (["HTTPS_PROXY", "https_proxy"], true),
+    ] {
+        let Some(raw) = names
+            .iter()
+            .find_map(|name| env::var(name).ok().filter(|v| !v.is_empty()))
+        else {
+            continue;
+        };
+        let proxy = if https {
+            reqwest::Proxy::https(&raw)
+        } else {
+            reqwest::Proxy::http(&raw)
+        };
+        if let Ok(proxy) = proxy {
+            builder = builder.proxy(proxy.no_proxy(no_proxy.clone()));
+        }
+    }
+    builder
+}
+
+pub fn http_client() -> reqwest::Client {
+    http_client_builder()
+        .build()
+        .unwrap_or_else(|_| reqwest::Client::new())
+}
+
 #[derive(Clone, Debug)]
 pub struct ProxmoxConfig {
     pub token: String,

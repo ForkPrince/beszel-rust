@@ -1,4 +1,4 @@
-use crate::config::{proxmox_config, round_two, ProxmoxConfig};
+use crate::config::{http_client_builder, proxmox_config, round_two, ProxmoxConfig};
 use crate::wire::{ProxmoxGuest, ProxmoxGuestDetails};
 use futures_util::StreamExt;
 use serde_json::Value;
@@ -174,7 +174,7 @@ impl PveClient {
     fn new(url: &str, token: &str, insecure_tls: bool) -> Result<Self, String> {
         let token = normalize_token(token)?;
         let base_url = normalize_url(url)?;
-        let mut builder = reqwest::Client::builder().timeout(REQUEST_TIMEOUT);
+        let mut builder = http_client_builder().timeout(REQUEST_TIMEOUT);
         if insecure_tls {
             builder = builder.danger_accept_invalid_certs(true);
         } else if let Some(tls) = native_tls_config() {

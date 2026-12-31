@@ -185,7 +185,7 @@ pub async fn update(use_mirror: bool) -> Result<bool, String> {
     // Resolve symlinks so we replace the real file, not the link.
     let exe = std::fs::canonicalize(&exe).unwrap_or(exe);
     let base = base_url(use_mirror);
-    let client = reqwest::Client::new();
+    let client = crate::config::http_client();
 
     println!("Checking for updates…");
     let checksums = fetch(&client, &format!("{base}/checksums.txt")).await?;

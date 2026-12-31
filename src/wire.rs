@@ -1074,10 +1074,14 @@ impl PackageUpdates {
         if self.security_known {
             p.push((2, boolv(true)));
         }
-        p.push((
-            3,
-            arr(self.packages.iter().map(|pkg| pkg.to_value()).collect()),
-        ));
+        if self.packages.is_empty() {
+            p.push((3, Value::Null));
+        } else {
+            p.push((
+                3,
+                arr(self.packages.iter().map(|pkg| pkg.to_value()).collect()),
+            ));
+        }
         map(p)
     }
 }
@@ -1216,6 +1220,434 @@ impl CombinedData {
             p.push((7, arr(self.proxmox.iter().map(|g| g.to_value()).collect())));
         }
         map(p)
+    }
+}
+
+type JsonMap = serde_json::Map<String, serde_json::Value>;
+
+fn jput(map: &mut JsonMap, key: &str, value: serde_json::Value) {
+    map.insert(key.to_string(), value);
+}
+
+fn jput_f64(map: &mut JsonMap, key: &str, value: f64) {
+    if value != 0.0 {
+        jput(map, key, serde_json::json!(value));
+    }
+}
+
+fn jput_u64(map: &mut JsonMap, key: &str, value: u64) {
+    if value != 0 {
+        jput(map, key, serde_json::json!(value));
+    }
+}
+
+fn jput_str(map: &mut JsonMap, key: &str, value: &str) {
+    if !value.is_empty() {
+        jput(map, key, serde_json::json!(value));
+    }
+}
+
+fn jput_arr_u64<const N: usize>(map: &mut JsonMap, key: &str, value: [u64; N]) {
+    if value.iter().any(|v| *v != 0) {
+        jput(map, key, serde_json::json!(value.to_vec()));
+    }
+}
+
+fn jput_arr_f64<const N: usize>(map: &mut JsonMap, key: &str, value: [f64; N]) {
+    if value.iter().any(|v| *v != 0.0) {
+        jput(map, key, serde_json::json!(value.to_vec()));
+    }
+}
+
+impl WiFi {
+    fn to_json(&self) -> serde_json::Value {
+        let mut map = JsonMap::new();
+        jput_str(&mut map, "s", &self.ssid);
+        if let Some(signal) = self.signal {
+            jput(&mut map, "r", serde_json::json!(signal));
+        }
+        if self.ap {
+            jput(&mut map, "a", serde_json::json!(true));
+        }
+        serde_json::Value::Object(map)
+    }
+}
+
+impl FsStats {
+    fn to_json(&self) -> serde_json::Value {
+        let mut map = JsonMap::new();
+        jput(&mut map, "d", serde_json::json!(self.disk_total));
+        jput(&mut map, "du", serde_json::json!(self.disk_used));
+        jput_u64(&mut map, "tr", self.total_read);
+        jput_u64(&mut map, "tw", self.total_write);
+        jput(&mut map, "rb", serde_json::json!(self.disk_read_bytes));
+        jput(&mut map, "wb", serde_json::json!(self.disk_write_bytes));
+        jput_arr_f64(&mut map, "dios", self.disk_io_stats);
+        jput_f64(&mut map, "it", self.inodes_total);
+        jput_f64(&mut map, "iu", self.inodes_used);
+        serde_json::Value::Object(map)
+    }
+}
+
+impl GPUData {
+    fn to_json(&self) -> serde_json::Value {
+        let mut map = JsonMap::new();
+        jput(&mut map, "n", serde_json::json!(self.name));
+        jput_f64(&mut map, "mu", self.memory_used);
+        jput_f64(&mut map, "mt", self.memory_total);
+        jput(&mut map, "u", serde_json::json!(self.usage));
+        jput_f64(&mut map, "p", self.power);
+        if !self.engines.is_empty() {
+            jput(&mut map, "e", serde_json::json!(self.engines));
+        }
+        jput_f64(&mut map, "pp", self.power_pkg);
+        serde_json::Value::Object(map)
+    }
+}
+
+impl ZfsPool {
+    fn to_json(&self) -> serde_json::Value {
+        let mut map = JsonMap::new();
+        jput_str(&mut map, "n", &self.display_name);
+        if self.hide_usage {
+            jput(&mut map, "hu", serde_json::json!(true));
+        }
+        if self.hide_io {
+            jput(&mut map, "hi", serde_json::json!(true));
+        }
+        if self.raw {
+            jput(&mut map, "raw", serde_json::json!(true));
+        }
+        jput(&mut map, "d", serde_json::json!(self.total));
+        jput(&mut map, "du", serde_json::json!(self.used));
+        jput_u64(&mut map, "rb", self.read_bytes);
+        jput_u64(&mut map, "wb", self.write_bytes);
+        jput_str(&mut map, "h", &self.health);
+        serde_json::Value::Object(map)
+    }
+}
+
+impl Stats {
+    fn to_json(&self) -> serde_json::Value {
+        let mut map = JsonMap::new();
+        jput(&mut map, "cpu", serde_json::json!(self.cpu));
+        jput_f64(&mut map, "cpum", self.max_cpu);
+        jput(&mut map, "m", serde_json::json!(self.mem));
+        jput_f64(&mut map, "mm", self.max_mem);
+        jput(&mut map, "mu", serde_json::json!(self.mem_used));
+        jput(&mut map, "mp", serde_json::json!(self.mem_pct));
+        jput(&mut map, "mb", serde_json::json!(self.mem_buff_cache));
+        jput_f64(&mut map, "mz", self.mem_zfs_arc);
+        jput_f64(&mut map, "s", self.swap);
+        jput_f64(&mut map, "su", self.swap_used);
+        jput(&mut map, "d", serde_json::json!(self.disk_total));
+        jput(&mut map, "du", serde_json::json!(self.disk_used));
+        jput(&mut map, "dp", serde_json::json!(self.disk_pct));
+        jput_f64(&mut map, "dr", self.disk_read_ps);
+        jput_f64(&mut map, "dw", self.disk_write_ps);
+        jput_f64(&mut map, "ns", self.network_sent);
+        jput_f64(&mut map, "nr", self.network_recv);
+        jput_f64(&mut map, "nsm", self.max_network_sent);
+        jput_f64(&mut map, "nrm", self.max_network_recv);
+        if !self.temperatures.is_empty() {
+            jput(&mut map, "t", serde_json::json!(self.temperatures));
+        }
+        if !self.extra_fs.is_empty() {
+            let extra: JsonMap = self
+                .extra_fs
+                .iter()
+                .map(|(k, v)| (k.clone(), v.to_json()))
+                .collect();
+            jput(&mut map, "efs", serde_json::Value::Object(extra));
+        }
+        if !self.gpu_data.is_empty() {
+            let gpu: JsonMap = self
+                .gpu_data
+                .iter()
+                .map(|(k, v)| (k.clone(), v.to_json()))
+                .collect();
+            jput(&mut map, "g", serde_json::Value::Object(gpu));
+        }
+        jput_arr_u64(&mut map, "b", self.bandwidth);
+        jput_arr_u64(&mut map, "bm", self.max_bandwidth);
+        jput(&mut map, "la", serde_json::json!(self.load_avg));
+        if self.battery != [0, 0] {
+            jput(&mut map, "bat", serde_json::json!(self.battery));
+        }
+        if !self.network_interfaces.is_empty() {
+            jput(&mut map, "ni", serde_json::json!(self.network_interfaces));
+        }
+        jput_arr_u64(&mut map, "dio", self.disk_io);
+        jput_arr_u64(&mut map, "diom", self.max_disk_io);
+        if !self.cpu_breakdown.is_empty() {
+            jput(&mut map, "cpub", serde_json::json!(self.cpu_breakdown));
+        }
+        if !self.cpu_cores_usage.is_empty() {
+            jput(&mut map, "cpus", serde_json::json!(self.cpu_cores_usage));
+        }
+        jput_arr_f64(&mut map, "dios", self.disk_io_stats);
+        jput_arr_f64(&mut map, "diosm", self.max_disk_io_stats);
+        if !self.fans.is_empty() {
+            jput(&mut map, "f", serde_json::json!(self.fans));
+        }
+        if !self.batteries.is_empty() {
+            jput(&mut map, "bats", serde_json::json!(self.batteries));
+        }
+        if !self.zfs_pools.is_empty() {
+            let pools: JsonMap = self
+                .zfs_pools
+                .iter()
+                .map(|(k, v)| (k.clone(), v.to_json()))
+                .collect();
+            jput(&mut map, "z", serde_json::Value::Object(pools));
+        }
+        jput_arr_u64(&mut map, "diot", self.disk_io_total);
+        if !self.wifi.is_empty() {
+            jput(&mut map, "wf", serde_json::json!(self.wifi));
+        }
+        jput_arr_u64(&mut map, "mem", self.mem_bytes);
+        jput_u64(&mut map, "memm", self.max_mem_bytes);
+        jput_arr_u64(&mut map, "swap", self.swap_bytes);
+        if self.tcp_connections != [0, 0, 0] {
+            jput(&mut map, "tcp", serde_json::json!(self.tcp_connections));
+        }
+        if !self.network_interface_errors.is_empty() {
+            jput(
+                &mut map,
+                "nie",
+                serde_json::json!(self.network_interface_errors),
+            );
+        }
+        jput_f64(&mut map, "it", self.inodes_total);
+        jput_f64(&mut map, "iu", self.inodes_used);
+        if let Some(swap_io) = self.swap_io {
+            jput(&mut map, "swio", serde_json::json!(swap_io));
+        }
+        serde_json::Value::Object(map)
+    }
+}
+
+impl Info {
+    fn to_json(&self) -> serde_json::Value {
+        let mut map = JsonMap::new();
+        if self.threads != 0 {
+            jput(&mut map, "t", serde_json::json!(self.threads));
+        }
+        jput(&mut map, "u", serde_json::json!(self.uptime));
+        jput(&mut map, "cpu", serde_json::json!(self.cpu));
+        jput(&mut map, "mp", serde_json::json!(self.mem_pct));
+        jput(&mut map, "dp", serde_json::json!(self.disk_pct));
+        jput_f64(&mut map, "b", self.bandwidth);
+        jput(&mut map, "v", serde_json::json!(self.agent_version));
+        jput_f64(&mut map, "g", self.gpu_pct);
+        jput_f64(&mut map, "dt", self.dashboard_temp);
+        jput(&mut map, "bb", serde_json::json!(self.bandwidth_bytes));
+        jput(&mut map, "la", serde_json::json!(self.load_avg));
+        if self.connection_type != 0 {
+            jput(&mut map, "ct", serde_json::json!(self.connection_type));
+        }
+        if !self.extra_fs_pct.is_empty() {
+            jput(&mut map, "efs", serde_json::json!(self.extra_fs_pct));
+        }
+        if !self.services.is_empty() {
+            jput(&mut map, "sv", serde_json::json!(self.services));
+        }
+        if self.battery != [0, 0] {
+            jput(&mut map, "bat", serde_json::json!(self.battery));
+        }
+        jput_str(&mut map, "rdn", &self.root_disk_name);
+        if !self.package_updates.is_empty() {
+            jput(&mut map, "pu", serde_json::json!(self.package_updates));
+        }
+        if !self.wifi.is_empty() {
+            let wifi: JsonMap = self
+                .wifi
+                .iter()
+                .map(|(k, v)| (k.clone(), v.to_json()))
+                .collect();
+            jput(&mut map, "wf", serde_json::Value::Object(wifi));
+        }
+        if self.systemd_logs {
+            jput(&mut map, "jl", serde_json::json!(true));
+        }
+        if let Some(proxmox) = &self.proxmox {
+            if !proxmox.is_empty() {
+                jput(&mut map, "pve", serde_json::json!(proxmox));
+            }
+        }
+        if self.proxmox_configured {
+            jput(&mut map, "pvc", serde_json::json!(true));
+        }
+        jput_f64(&mut map, "ip", self.inodes_pct);
+        jput(&mut map, "bs", serde_json::json!(0));
+        jput(&mut map, "br", serde_json::json!(0));
+        serde_json::Value::Object(map)
+    }
+}
+
+impl Details {
+    fn to_json(&self) -> serde_json::Value {
+        serde_json::json!({
+            "Hostname": self.hostname,
+            "Kernel": self.kernel,
+            "Cores": self.cores,
+            "Threads": self.threads,
+            "CpuModel": self.cpu_model,
+            "Os": self.os,
+            "OsName": self.os_name,
+            "Arch": self.arch,
+            "Podman": self.podman,
+            "MemoryTotal": self.memory_total,
+            "SmartInterval": self.smart_interval_ns,
+            "ZfsInterval": self.zfs_interval_ns,
+            "Sockets": self.sockets,
+        })
+    }
+}
+
+impl ContainerStats {
+    fn to_json(&self) -> serde_json::Value {
+        let mut map = JsonMap::new();
+        jput(&mut map, "n", serde_json::json!(self.name));
+        jput(&mut map, "c", serde_json::json!(self.cpu));
+        jput(&mut map, "m", serde_json::json!(self.mem));
+        jput_f64(&mut map, "ns", self.network_sent);
+        jput_f64(&mut map, "nr", self.network_recv);
+        jput_arr_u64(&mut map, "b", self.bandwidth);
+        if let Some(disk_io) = self.disk_io {
+            jput(&mut map, "d", serde_json::json!(disk_io));
+        }
+        if self.update_available {
+            jput(&mut map, "u", serde_json::json!(true));
+        }
+        serde_json::Value::Object(map)
+    }
+}
+
+impl SystemdService {
+    fn to_json(&self) -> serde_json::Value {
+        serde_json::json!({
+            "n": self.name,
+            "s": self.state,
+            "c": self.cpu,
+            "m": self.mem,
+            "mp": self.mem_peak,
+            "ss": self.sub,
+            "cp": self.cpu_peak,
+        })
+    }
+}
+
+impl MonitorResult {
+    fn to_json(&self) -> serde_json::Value {
+        let mut map = JsonMap::new();
+        jput(
+            &mut map,
+            "AvgResponse",
+            serde_json::json!(self.avg_response),
+        );
+        jput(
+            &mut map,
+            "AvgResponse1h",
+            serde_json::json!(self.avg_response_1h),
+        );
+        jput(
+            &mut map,
+            "MinResponse",
+            serde_json::json!(self.min_response),
+        );
+        jput(
+            &mut map,
+            "MinResponse1h",
+            serde_json::json!(self.min_response_1h),
+        );
+        jput(
+            &mut map,
+            "MaxResponse",
+            serde_json::json!(self.max_response),
+        );
+        jput(
+            &mut map,
+            "MaxResponse1h",
+            serde_json::json!(self.max_response_1h),
+        );
+        jput(&mut map, "PacketLoss", serde_json::json!(self.packet_loss));
+        jput(
+            &mut map,
+            "PacketLoss1h",
+            serde_json::json!(self.packet_loss_1h),
+        );
+        jput(
+            &mut map,
+            "LastProbeAt",
+            serde_json::json!(self.last_probe_at),
+        );
+        jput(
+            &mut map,
+            "SampleCount",
+            serde_json::json!(self.sample_count),
+        );
+        jput(&mut map, "TotalCount", serde_json::json!(self.total_count));
+        jput(
+            &mut map,
+            "SuccessCount",
+            serde_json::json!(self.success_count),
+        );
+        jput(
+            &mut map,
+            "ResponseSum",
+            serde_json::json!(self.response_sum),
+        );
+        if let Some(expires) = self.cert_expires {
+            let mut cert = JsonMap::new();
+            jput(&mut cert, "expires", serde_json::json!(expires));
+            if let Some(issuer) = &self.cert_issuer {
+                jput_str(&mut cert, "issuer", issuer);
+            }
+            jput(&mut map, "Cert", serde_json::Value::Object(cert));
+        } else {
+            jput(&mut map, "Cert", serde_json::Value::Null);
+        }
+        serde_json::Value::Object(map)
+    }
+}
+
+impl CombinedData {
+    pub fn to_json(&self) -> serde_json::Value {
+        let mut map = JsonMap::new();
+        jput(&mut map, "stats", self.stats.to_json());
+        jput(&mut map, "info", self.info.to_json());
+        match &self.containers {
+            Some(containers) => jput(
+                &mut map,
+                "container",
+                serde_json::Value::Array(containers.iter().map(|c| c.to_json()).collect()),
+            ),
+            None => jput(&mut map, "container", serde_json::Value::Null),
+        }
+        if !self.systemd_services.is_empty() {
+            jput(
+                &mut map,
+                "systemd",
+                serde_json::Value::Array(
+                    self.systemd_services.iter().map(|s| s.to_json()).collect(),
+                ),
+            );
+        }
+        match &self.details {
+            Some(details) => jput(&mut map, "Details", details.to_json()),
+            None => jput(&mut map, "Details", serde_json::Value::Null),
+        }
+        if self.systemd_services_updated {
+            jput(&mut map, "systemdUpdated", serde_json::json!(true));
+        }
+        let monitors: JsonMap = self
+            .monitors
+            .iter()
+            .map(|(k, v)| (k.clone(), v.to_json()))
+            .collect();
+        jput(&mut map, "Monitors", serde_json::Value::Object(monitors));
+        serde_json::Value::Object(map)
     }
 }
 
@@ -1434,6 +1866,36 @@ mod tests {
         let opts = DataRequestOptions::from_value(&parsed.data);
         assert_eq!(opts.cache_time_ms, 60_000);
         assert!(opts.include_details);
+    }
+
+    #[test]
+    fn legacy_json_shape() {
+        let mut data = CombinedData::default();
+        data.stats.cpu = 12.5;
+        data.stats.swap = 1.0;
+        data.info.agent_version = "0.22.0".into();
+        data.info.connection_type = CONNECTION_TYPE_SSH;
+        data.info.hostname = "host".into();
+        let json = data.to_json();
+        assert_eq!(json["stats"]["cpu"], serde_json::json!(12.5));
+        assert_eq!(json["stats"]["s"], serde_json::json!(1.0));
+        assert_eq!(json["stats"]["la"], serde_json::json!([0.0, 0.0, 0.0]));
+        assert!(json["stats"].get("t").is_none());
+        assert_eq!(json["info"]["v"], serde_json::json!("0.22.0"));
+        assert_eq!(json["info"]["ct"], serde_json::json!(1));
+        assert_eq!(json["info"]["bs"], serde_json::json!(0));
+        assert!(json["info"].get("h").is_none());
+        assert!(json["info"].get("b").is_none());
+        assert_eq!(json["container"], serde_json::Value::Null);
+        assert_eq!(json["Details"], serde_json::Value::Null);
+        assert_eq!(json["Monitors"], serde_json::json!({}));
+        assert!(json.get("systemd").is_none());
+    }
+
+    #[test]
+    fn package_updates_empty_packages_is_null() {
+        let value = PackageUpdates::default().to_value();
+        assert_eq!(map_get(&value, 3), Some(&Value::Null));
     }
 
     #[test]

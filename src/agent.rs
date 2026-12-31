@@ -22,6 +22,7 @@ use crate::wire::{
     ACTION_GET_CONTAINER_LOGS, ACTION_GET_DATA, ACTION_GET_PACKAGE_UPDATES,
     ACTION_GET_PROXMOX_GUEST_DETAILS, ACTION_GET_SMART_DATA, ACTION_GET_SYSTEMD_INFO,
     ACTION_GET_SYSTEMD_LOGS, ACTION_GET_ZFS_DATA, ACTION_SYNC_NETWORK_MONITORS, CACHE_TIME_DEFAULT,
+    CONNECTION_TYPE_SSH,
 };
 use crate::VERSION;
 use ciborium::Value;
@@ -373,7 +374,29 @@ impl Agent {
         inner.details.hostname.clone()
     }
 
+    pub async fn gather_legacy_data(&self) -> CombinedData {
+        let options = DataRequestOptions {
+            cache_time_ms: CACHE_TIME_DEFAULT,
+            include_details: false,
+        };
+        self.gather_stats_inner(options, CONNECTION_TYPE_SSH, true)
+            .await
+            .1
+            .unwrap_or_default()
+    }
+
     async fn gather_stats(&self, options: DataRequestOptions, connection_type: u8) -> Vec<u8> {
+        self.gather_stats_inner(options, connection_type, false)
+            .await
+            .0
+    }
+
+    async fn gather_stats_inner(
+        &self,
+        options: DataRequestOptions,
+        connection_type: u8,
+        want_data: bool,
+    ) -> (Vec<u8>, Option<CombinedData>) {
         let mut inner = self.inner.lock().await;
         let cache_time_ms = options.cache_time_ms;
 
@@ -383,13 +406,19 @@ impl Agent {
             if fresh {
                 log::debug!("Cached data: cacheTimeMs={cache_time_ms}");
                 if let Some(bytes) = entry.encoded.get(&connection_type) {
-                    return bytes.clone();
+                    let bytes = bytes.clone();
+                    let data = want_data.then(|| {
+                        let mut data = entry.data.clone();
+                        data.info.connection_type = connection_type;
+                        data
+                    });
+                    return (bytes, data);
                 }
                 let mut data = entry.data.clone();
                 data.info.connection_type = connection_type;
                 let bytes = crate::wire::encode_value(&data.to_value()).unwrap_or_default();
                 entry.encoded.insert(connection_type, bytes.clone());
-                return bytes;
+                return (bytes, want_data.then_some(data));
             }
         }
 
@@ -600,10 +629,11 @@ impl Agent {
         if should_attach {
             data.details = Some(inner.details.clone());
             inner.details_dirty = false;
-            return crate::wire::encode_value(&data.to_value()).unwrap_or_default();
+            let bytes = crate::wire::encode_value(&data.to_value()).unwrap_or_default();
+            return (bytes, want_data.then_some(data));
         }
 
-        cached_bytes
+        (cached_bytes, want_data.then_some(data))
     }
 
     pub fn stop(&self) {

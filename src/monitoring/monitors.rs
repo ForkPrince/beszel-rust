@@ -1,6 +1,6 @@
 //! Network monitor probes, scheduling, history and certificate tracking.
 
-use crate::config::resolve_host;
+use crate::config::{http_client_builder, resolve_host};
 use crate::wire::{MonitorConfig, MonitorResult, MonitorSyncRequest};
 use ciborium::Value;
 use rand::Rng;
@@ -476,13 +476,15 @@ impl ProbeContext {
         let mut clients = HashMap::new();
         for ip_version in [IP_VERSION_AUTO, IP_VERSION_4, IP_VERSION_6] {
             for skip_tls_verify in [false, true] {
-                let mut builder = reqwest::Client::builder()
+                let mut builder = http_client_builder()
                     .timeout(MAX_PROBE_TIMEOUT)
                     .dns_resolver(Arc::new(FamilyResolver { ip_version }));
                 if skip_tls_verify {
                     builder = builder.danger_accept_invalid_certs(true);
                 }
-                let client = builder.build().unwrap_or_else(|_| reqwest::Client::new());
+                let client = builder
+                    .build()
+                    .unwrap_or_else(|_| crate::config::http_client());
                 clients.insert((ip_version, skip_tls_verify), client);
             }
         }

@@ -10,8 +10,8 @@ use crate::config::{get_env, get_hub_headers, get_token};
 use crate::health;
 use crate::wire::{
     self, AgentResponse, FingerprintRequest, FingerprintResponse, HubRequest, ResponsePayload,
-    ACTION_CHECK_FINGERPRINT, ACTION_GET_DATA, ACTION_GET_PROXMOX_GUEST_DETAILS,
-    CACHE_TIME_DEFAULT, CONNECTION_TYPE_SSH, CONNECTION_TYPE_WEBSOCKET,
+    ACTION_CHECK_FINGERPRINT, ACTION_GET_PROXMOX_GUEST_DETAILS, CONNECTION_TYPE_SSH,
+    CONNECTION_TYPE_WEBSOCKET,
 };
 use crate::{MIN_VERSION_AGENT_RESPONSE, MIN_VERSION_CBOR, VERSION};
 use ciborium::Value;
@@ -374,7 +374,10 @@ fn ssh_server_config(host_key: PrivateKey) -> Result<Arc<russh::server::Config>,
         auth_rejection_time_initial: Some(Duration::ZERO),
         keys: vec![host_key],
         preferred: Preferred {
-            kex: Cow::Owned(vec![russh::kex::MLKEM768X25519_SHA256, russh::kex::CURVE25519]),
+            kex: Cow::Owned(vec![
+                russh::kex::MLKEM768X25519_SHA256,
+                russh::kex::CURVE25519,
+            ]),
             cipher: Cow::Owned(vec![russh::cipher::CHACHA20_POLY1305]),
             mac: Cow::Owned(vec![russh::mac::HMAC_SHA256_ETM]),
             ..Default::default()
@@ -623,34 +626,16 @@ async fn write_legacy_stats(
     write_half: &russh::ChannelWriteHalf<Msg>,
     hub_version: Option<(u64, u64, u64)>,
 ) {
-    let request = Value::Map(vec![(
-        Value::Integer(0.into()),
-        Value::Integer(CACHE_TIME_DEFAULT.into()),
-    )]);
-    let payload = agent
-        .handle_request(ACTION_GET_DATA, &request, CONNECTION_TYPE_SSH)
-        .await;
-
-    let value = match payload {
-        Ok(ResponsePayload::SystemData(data)) => data.to_value(),
-        Ok(ResponsePayload::EncodedSystemData(bytes)) => {
-            wire::decode_value(&bytes).unwrap_or(Value::Null)
-        }
-        Ok(other) => direct_payload_value(other),
-        Err(err) => AgentResponse::from_error(err, None).to_value(),
-    };
-
+    let data = agent.gather_legacy_data().await;
     let use_cbor = hub_version.map(|v| v >= MIN_VERSION_CBOR).unwrap_or(false);
-    if !use_cbor {
-        // JSON is only needed by hubs older than 0.12. Encoding CBOR keeps the
-        // session parseable for 0.12 and newer hubs.
-        log::warn!(
-            "hub version is older than 0.12; sending CBOR instead of the legacy JSON payload"
-        );
-    }
-    if let Ok(bytes) = wire::encode_value(&value) {
-        let _ = write_half.data_bytes(bytes).await;
-    }
+    let bytes = if use_cbor {
+        wire::encode_value(&data.to_value()).unwrap_or_default()
+    } else {
+        let mut bytes = serde_json::to_vec(&data.to_json()).unwrap_or_default();
+        bytes.push(b'\n');
+        bytes
+    };
+    let _ = write_half.data_bytes(bytes).await;
     let _ = write_half.exit_status(0).await;
     let _ = write_half.eof().await;
     let _ = write_half.close().await;
@@ -786,6 +771,243 @@ fn ws_stale(last_inbound_unix_secs: i64, now_unix_secs: i64) -> bool {
     now_unix_secs.saturating_sub(last_inbound_unix_secs) > WS_DEADLINE.as_secs() as i64
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct SocksProxy {
+    host: String,
+    port: u16,
+    username: String,
+    password: String,
+}
+
+fn percent_decode(value: &str) -> String {
+    let bytes = value.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let hex = std::str::from_utf8(&bytes[i + 1..i + 3]).unwrap_or("");
+            if let Ok(byte) = u8::from_str_radix(hex, 16) {
+                out.push(byte);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn parse_socks_proxy(raw: &str) -> Option<SocksProxy> {
+    let url = url::Url::parse(raw).ok()?;
+    if url.scheme() != "socks5" && url.scheme() != "socks5h" {
+        return None;
+    }
+    let host = url.host_str()?.to_string();
+    if host.is_empty() {
+        return None;
+    }
+    Some(SocksProxy {
+        host,
+        port: url.port().unwrap_or(1080),
+        username: percent_decode(url.username()),
+        password: percent_decode(url.password().unwrap_or("")),
+    })
+}
+
+fn all_proxy() -> Option<SocksProxy> {
+    let raw = ["BESZEL_AGENT_ALL_PROXY", "ALL_PROXY", "all_proxy"]
+        .iter()
+        .find_map(|name| std::env::var(name).ok().filter(|v| !v.is_empty()))?;
+    parse_socks_proxy(&raw)
+}
+
+fn no_proxy_bypass(host: &str, list: &str) -> bool {
+    let host_ip: Option<std::net::IpAddr> = host.parse().ok();
+    for entry in list.split(',') {
+        let entry = entry.trim();
+        if entry.is_empty() {
+            continue;
+        }
+        if let Some((network, prefix)) = entry.split_once('/') {
+            if let (Some(ip), Ok(network), Ok(prefix)) = (
+                host_ip,
+                network.parse::<std::net::IpAddr>(),
+                prefix.parse::<u32>(),
+            ) {
+                let matches = match (ip, network) {
+                    (std::net::IpAddr::V4(ip), std::net::IpAddr::V4(network)) => {
+                        prefix <= 32
+                            && (u32::from(ip) >> (32 - prefix.min(32)))
+                                == (u32::from(network) >> (32 - prefix.min(32)))
+                    }
+                    (std::net::IpAddr::V6(ip), std::net::IpAddr::V6(network)) => {
+                        prefix <= 128
+                            && (u128::from(ip) >> (128 - prefix.min(128)))
+                                == (u128::from(network) >> (128 - prefix.min(128)))
+                    }
+                    _ => false,
+                };
+                if matches {
+                    return true;
+                }
+            }
+            continue;
+        }
+        if let Ok(entry_ip) = entry.parse::<std::net::IpAddr>() {
+            if host_ip == Some(entry_ip) {
+                return true;
+            }
+            continue;
+        }
+        if let Some(zone) = entry.strip_prefix("*.") {
+            let zone = format!(".{}", zone.trim_end_matches('.'));
+            if host.ends_with(&zone) || host == &zone[1..] {
+                return true;
+            }
+            continue;
+        }
+        if entry.trim_end_matches('.') == host {
+            return true;
+        }
+    }
+    false
+}
+
+fn proxy_bypassed(host: &str) -> bool {
+    let list = ["NO_PROXY", "no_proxy"]
+        .iter()
+        .find_map(|name| std::env::var(name).ok().filter(|v| !v.is_empty()));
+    match list {
+        Some(list) => no_proxy_bypass(host, &list),
+        None => false,
+    }
+}
+
+async fn socks5_connect(
+    proxy: &SocksProxy,
+    host: &str,
+    port: u16,
+) -> Result<tokio::net::TcpStream, String> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut stream = tokio::net::TcpStream::connect((proxy.host.as_str(), proxy.port))
+        .await
+        .map_err(|e| e.to_string())?;
+    let has_auth = !proxy.username.is_empty() || !proxy.password.is_empty();
+    if has_auth {
+        stream
+            .write_all(&[5, 2, 0, 2])
+            .await
+            .map_err(|e| e.to_string())?;
+    } else {
+        stream
+            .write_all(&[5, 1, 0])
+            .await
+            .map_err(|e| e.to_string())?;
+    }
+    let mut greeting = [0u8; 2];
+    stream
+        .read_exact(&mut greeting)
+        .await
+        .map_err(|e| e.to_string())?;
+    if greeting[0] != 5 {
+        return Err("socks connect: unexpected protocol version".to_string());
+    }
+    match greeting[1] {
+        0 => {}
+        2 => {
+            let user = proxy.username.as_bytes();
+            let pass = proxy.password.as_bytes();
+            if user.len() > 255 || pass.len() > 255 {
+                return Err("socks connect: username or password too long".to_string());
+            }
+            let mut auth = vec![1, user.len() as u8];
+            auth.extend_from_slice(user);
+            auth.push(pass.len() as u8);
+            auth.extend_from_slice(pass);
+            stream.write_all(&auth).await.map_err(|e| e.to_string())?;
+            let mut reply = [0u8; 2];
+            stream
+                .read_exact(&mut reply)
+                .await
+                .map_err(|e| e.to_string())?;
+            if reply[1] != 0 {
+                return Err("socks connect: username/password authentication failed".to_string());
+            }
+        }
+        0xff => return Err("socks connect: no acceptable authentication methods".to_string()),
+        method => return Err(format!("socks connect: unknown auth method {method}")),
+    }
+    let mut request = vec![5, 1, 0];
+    if let Ok(ip) = host.parse::<std::net::Ipv4Addr>() {
+        request.push(1);
+        request.extend_from_slice(&ip.octets());
+    } else if let Ok(ip) = host.parse::<std::net::Ipv6Addr>() {
+        request.push(4);
+        request.extend_from_slice(&ip.octets());
+    } else {
+        if host.len() > 255 {
+            return Err("socks connect: destination host too long".to_string());
+        }
+        request.push(3);
+        request.push(host.len() as u8);
+        request.extend_from_slice(host.as_bytes());
+    }
+    request.extend_from_slice(&port.to_be_bytes());
+    stream
+        .write_all(&request)
+        .await
+        .map_err(|e| e.to_string())?;
+    let mut head = [0u8; 4];
+    stream
+        .read_exact(&mut head)
+        .await
+        .map_err(|e| e.to_string())?;
+    if head[0] != 5 {
+        return Err("socks connect: unexpected protocol version".to_string());
+    }
+    if head[1] != 0 {
+        return Err(format!("socks connect: proxy returned error {}", head[1]));
+    }
+    let bound_len = match head[3] {
+        1 => 4,
+        4 => 16,
+        3 => {
+            let mut len = [0u8; 1];
+            stream
+                .read_exact(&mut len)
+                .await
+                .map_err(|e| e.to_string())?;
+            len[0] as usize
+        }
+        atyp => return Err(format!("socks connect: unknown address type {atyp}")),
+    };
+    let mut bound = vec![0u8; bound_len + 2];
+    stream
+        .read_exact(&mut bound)
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(stream)
+}
+
+async fn dial_hub(url: &url::Url) -> Result<tokio::net::TcpStream, String> {
+    let host = url
+        .host_str()
+        .ok_or_else(|| "hub URL has no host".to_string())?;
+    let port = url.port().unwrap_or(match url.scheme() {
+        "wss" | "https" => 443,
+        _ => 80,
+    });
+    if let Some(proxy) = all_proxy() {
+        if !proxy_bypassed(host) {
+            return socks5_connect(&proxy, host, port).await;
+        }
+    }
+    tokio::net::TcpStream::connect((host, port))
+        .await
+        .map_err(|e| e.to_string())
+}
+
 /// Run a WebSocket session until it closes or the shutdown signal fires.
 ///
 /// A `WebSocketConnected` event is emitted once the hub has proven it holds
@@ -832,10 +1054,13 @@ pub async fn run_websocket(
         tokio_tungstenite::Connector::Plain
     };
 
-    let (mut ws, _response) = tokio::time::timeout(
-        Duration::from_secs(30),
-        tokio_tungstenite::connect_async_tls_with_config(request, None, false, Some(connector)),
-    )
+    let (mut ws, _response) = tokio::time::timeout(Duration::from_secs(30), async {
+        let stream = dial_hub(&config.url).await.map_err(|message| {
+            tokio_tungstenite::tungstenite::Error::Io(std::io::Error::other(message))
+        })?;
+        tokio_tungstenite::client_async_tls_with_config(request, stream, None, Some(connector))
+            .await
+    })
     .await
     .map_err(|_| "connection timed out".to_string())?
     .map_err(|e| {
@@ -1313,6 +1538,30 @@ mod tests {
     }
 
     #[test]
+    fn socks_proxy_parsing() {
+        let proxy = parse_socks_proxy("socks5://user:p%40ss@proxy.example.com").unwrap();
+        assert_eq!(proxy.host, "proxy.example.com");
+        assert_eq!(proxy.port, 1080);
+        assert_eq!(proxy.username, "user");
+        assert_eq!(proxy.password, "p@ss");
+        assert!(parse_socks_proxy("socks5h://127.0.0.1:9050").is_some());
+        assert!(parse_socks_proxy("http://127.0.0.1:8080").is_none());
+        assert!(parse_socks_proxy("not a url").is_none());
+    }
+
+    #[test]
+    fn no_proxy_matching() {
+        assert!(no_proxy_bypass("localhost", "localhost,example.com"));
+        assert!(no_proxy_bypass("example.com", "*.example.com"));
+        assert!(no_proxy_bypass("sub.example.com", "*.example.com"));
+        assert!(!no_proxy_bypass("sub.example.com", "example.com"));
+        assert!(no_proxy_bypass("127.0.0.1", "127.0.0.0/8"));
+        assert!(no_proxy_bypass("10.1.2.3", "10.1.2.3"));
+        assert!(!no_proxy_bypass("10.1.2.4", "10.1.2.3"));
+        assert!(!no_proxy_bypass("hub.example.com", "localhost"));
+    }
+
+    #[test]
     fn version_ordering() {
         assert!((0, 12, 0) < MIN_VERSION_AGENT_RESPONSE);
         assert!((0, 13, 0) >= MIN_VERSION_AGENT_RESPONSE);
@@ -1486,10 +1735,10 @@ mod tests {
         let mut channel = handle.channel_open_session().await.unwrap();
         channel.request_shell(false).await.unwrap();
         let request = HubRequest {
-            action: ACTION_GET_DATA,
+            action: crate::wire::ACTION_GET_DATA,
             data: Value::Map(vec![(
                 Value::Integer(0.into()),
-                Value::Integer(CACHE_TIME_DEFAULT.into()),
+                Value::Integer(crate::wire::CACHE_TIME_DEFAULT.into()),
             )]),
             id: Some(42),
         };

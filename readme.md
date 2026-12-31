@@ -106,9 +106,9 @@ precedence over the unprefixed ones.
 
 ## Known gaps
 
-- Hubs older than 0.12 expect the legacy JSON one-shot payload. This build
-  logs a warning and sends CBOR instead.
-- `BESZEL_AGENT_ALL_PROXY` and `ALL_PROXY` dialing is not implemented.
+- None on Linux. `BESZEL_AGENT_ALL_PROXY` / `ALL_PROXY` (socks5/socks5h, with
+  `NO_PROXY` bypass) is honoured for the hub WebSocket connection, matching
+  the Go agent.
 
 ## License
 
