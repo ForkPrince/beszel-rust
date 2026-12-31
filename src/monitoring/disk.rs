@@ -1052,6 +1052,8 @@ mod tests {
         assert_eq!(mounts[4].device, "/dev/dm-0");
     }
 
+    // Linux device-key semantics; Windows keys are the device as-is.
+    #[cfg(not(target_os = "windows"))]
     #[test]
     fn root_key_resolves_symlink_and_label() {
         let c = counters(&[("dm-0", "ubuntu--vg-ubuntu--lv"), ("sda", "")]);
@@ -1075,6 +1077,8 @@ mod tests {
         assert_eq!(key, "nvme9n1p2");
     }
 
+    // Linux device-key semantics; Windows keys are the device as-is.
+    #[cfg(not(target_os = "windows"))]
     #[test]
     fn extra_tmpfs_overlay_keyed_by_device() {
         let c = counters(&[("sda", "")]);

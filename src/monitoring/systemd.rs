@@ -1,7 +1,7 @@
 use crate::config::{get_env, round_two};
 use crate::monitoring::run_command;
 use crate::wire::SystemdService;
-#[cfg(any(target_os = "linux", test))]
+#[cfg(target_os = "linux")]
 use serde_json::Map;
 use serde_json::Value;
 use std::collections::HashMap;
