@@ -4,6 +4,8 @@
 pub mod cpu;
 #[cfg_attr(not(target_os = "linux"), allow(dead_code, unused_imports, unused_variables))]
 pub mod disk;
+#[cfg(target_os = "linux")]
+pub mod dbus;
 pub mod docker;
 pub mod gpu;
 #[cfg_attr(not(target_os = "linux"), allow(dead_code, unused_imports, unused_variables))]
