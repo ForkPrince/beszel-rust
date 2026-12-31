@@ -1,21 +1,208 @@
 use crate::config::get_env;
-use crate::monitoring::run_command;
+use crate::monitoring::run_command_with_status;
 use crate::wire::{SmartAttribute, SmartData};
 use serde_json::Value;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::time::Duration;
 
 #[derive(Clone, Debug, Default)]
 pub struct SmartManager {
     data: BTreeMap<String, SmartData>,
     warned_missing_smartctl: bool,
+    /// Last reading per target key ("name|dtype"), reused while a disk is
+    /// in standby so it does not disappear from the hub.
+    last: HashMap<String, SmartData>,
+    /// Targets already woken once this run to collect them at least once.
+    woken: HashSet<String>,
+    scan_cache: Option<(std::time::Instant, Vec<SmartDevice>, bool)>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct SmartDevice {
+    name: String,
+    dtype: String,
+    explicit: bool,
+}
+
+fn is_executable(path: &std::path::Path) -> bool {
+    if !path.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        return std::fs::metadata(path)
+            .map(|m| m.permissions().mode() & 0o111 != 0)
+            .unwrap_or(false);
+    }
+    #[cfg(not(unix))]
+    true
+}
+
+/// smartctl discovery like Go: PATH, then the Windows install location,
+/// then Homebrew (launchd/systemd PATH often misses it on macOS).
 fn smartctl_path() -> Option<std::path::PathBuf> {
-    let paths = std::env::var_os("PATH")?;
-    std::env::split_paths(&paths)
-        .map(|dir| dir.join(if cfg!(windows) { "smartctl.exe" } else { "smartctl" }))
-        .find(|path| path.is_file())
+    let file = if cfg!(windows) {
+        "smartctl.exe"
+    } else {
+        "smartctl"
+    };
+    if let Some(paths) = std::env::var_os("PATH") {
+        if let Some(found) = std::env::split_paths(&paths)
+            .map(|dir| dir.join(file))
+            .find(|path| is_executable(path))
+        {
+            return Some(found);
+        }
+    }
+    #[cfg(windows)]
+    {
+        let location =
+            std::path::PathBuf::from(r"C:\Program Files\smartmontools\bin\smartctl.exe");
+        if location.is_file() {
+            return Some(location);
+        }
+    }
+    let homebrew = if cfg!(target_os = "macos") {
+        Some(std::path::PathBuf::from("/opt/homebrew/bin/smartctl"))
+    } else if cfg!(target_os = "linux") {
+        Some(std::path::PathBuf::from(
+            "/home/linuxbrew/.linuxbrew/bin/smartctl",
+        ))
+    } else {
+        None
+    };
+    homebrew.filter(|path| is_executable(path))
+}
+
+/// SMART_DEVICES entries, Go semantics: split on the separator, each entry
+/// is name[:dtype] cut at the first colon, dtype lowercased and explicit.
+/// An entry with no name is an error; no entries at all disables SMART.
+fn parse_configured_devices(raw: &str, separator: &str) -> Result<Vec<SmartDevice>, String> {
+    let mut devices = Vec::new();
+    for entry in raw.split(separator) {
+        let entry = entry.trim();
+        if entry.is_empty() {
+            continue;
+        }
+        let (name, dtype) = match entry.split_once(':') {
+            Some((name, dtype)) => (name.trim(), dtype.trim().to_ascii_lowercase()),
+            None => (entry, String::new()),
+        };
+        if name.is_empty() {
+            return Err(format!("invalid SMART_DEVICES entry {entry:?}"));
+        }
+        devices.push(SmartDevice {
+            name: name.to_string(),
+            explicit: !dtype.is_empty(),
+            dtype,
+        });
+    }
+    if devices.is_empty() {
+        return Err("no valid SMART data found".to_string());
+    }
+    Ok(devices)
+}
+
+/// Merge SMART_DEVICES into the scanned devices, like Go: a configured
+/// entry with a type replaces the scanned entry for the same path when it
+/// was scanned exactly once; otherwise it is added (extra RAID members
+/// sharing a controller path). Duplicates are dropped.
+fn merge_devices(scanned: Vec<SmartDevice>, configured: Vec<SmartDevice>) -> Vec<SmartDevice> {
+    let mut devices = scanned;
+    let mut name_counts: HashMap<String, usize> = HashMap::new();
+    for device in &devices {
+        *name_counts.entry(device.name.clone()).or_insert(0) += 1;
+    }
+    for device in configured {
+        if let Some(existing) = devices
+            .iter_mut()
+            .find(|d| d.name == device.name && d.dtype == device.dtype)
+        {
+            existing.explicit = existing.explicit || device.explicit;
+            continue;
+        }
+        if name_counts.get(&device.name).copied().unwrap_or(0) == 1 {
+            if !device.dtype.is_empty() {
+                if let Some(existing) = devices.iter_mut().find(|d| d.name == device.name) {
+                    *existing = device.clone();
+                }
+                name_counts.insert(device.name.clone(), 0);
+            }
+            continue;
+        }
+        devices.push(device);
+    }
+    let mut seen: HashSet<(String, String)> = HashSet::new();
+    devices.retain(|d| !d.name.is_empty() && seen.insert((d.name.clone(), d.dtype.clone())));
+    devices
+}
+
+fn is_nvme_controller_path(path: &str) -> bool {
+    let base = path.rsplit(['/', '\\']).next().unwrap_or(path);
+    match base.strip_prefix("nvme") {
+        Some(suffix) => !suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_digit()),
+        None => false,
+    }
+}
+
+/// smartctl queries to try for a device, in order, like Go: an explicit
+/// SMART_DEVICES type is used as-is; scanned ata/scsi types are often
+/// wrong (SATA behind a SAS HBA or in Docker), so auto-detect first, with
+/// sat as a further fallback for scsi; NVMe controller paths fall back to
+/// their first namespace.
+fn attempts_for(device: &SmartDevice, excluded: &HashSet<String>) -> Vec<(String, String)> {
+    let dtype = device.dtype.to_ascii_lowercase();
+    let mut attempts: Vec<(String, String)> = if device.explicit {
+        vec![(device.name.clone(), device.dtype.clone())]
+    } else if dtype == "scsi" {
+        vec![
+            (device.name.clone(), String::new()),
+            (device.name.clone(), "sat".to_string()),
+        ]
+    } else if dtype == "ata" {
+        vec![(device.name.clone(), String::new())]
+    } else {
+        vec![(device.name.clone(), device.dtype.clone())]
+    };
+    if is_nvme_controller_path(&device.name) && (dtype.is_empty() || dtype == "nvme") {
+        let namespace = format!("{}n1", device.name);
+        if !excluded.contains(&namespace) {
+            attempts.push((namespace, device.dtype.clone()));
+        }
+    }
+    attempts
+}
+
+fn smartctl_args(path: &str, dtype: &str, ata: bool, standby: bool) -> Vec<String> {
+    let mut args = Vec::new();
+    if !dtype.is_empty() {
+        args.push("-d".to_string());
+        args.push(dtype.to_string());
+    }
+    args.push("-a".to_string());
+    args.push("--json=c".to_string());
+    let lower = dtype.to_ascii_lowercase();
+    if ata || lower == "sat" || lower == "ata" {
+        args.push("-l".to_string());
+        args.push("devstat".to_string());
+    }
+    if standby {
+        args.push("-n".to_string());
+        args.push("standby".to_string());
+    }
+    args.push(path.to_string());
+    args
+}
+
+/// smartctl skipped the device because -n standby found it in a low-power
+/// mode: exit bit 1 plus its "Device is in X mode" message.
+fn is_standby(output: &str, exit_code: Option<i32>) -> bool {
+    if exit_code.unwrap_or(0) & 2 == 0 {
+        return false;
+    }
+    let upper = output.to_ascii_uppercase();
+    upper.contains("DEVICE IS IN ") && upper.contains(" MODE")
 }
 
 fn json_u64(v: &Value) -> u64 {
@@ -379,27 +566,6 @@ fn parse_smartctl(output: &str, dtype: &str) -> Option<SmartData> {
     }
     data.attributes = attrs;
     Some(data)
-}
-
-fn parse_device_spec(spec: &str) -> (String, String) {
-    let spec = spec.trim();
-    if let Some((path, dtype)) = spec.split_once("::") {
-        (path.trim().to_string(), dtype.trim().to_string())
-    } else if let Some((path, dtype)) = spec.rsplit_once(',') {
-        if !dtype.contains('/') {
-            (path.trim().to_string(), dtype.trim().to_string())
-        } else {
-            (spec.to_string(), String::new())
-        }
-    } else if let Some((path, dtype)) = spec.rsplit_once(':') {
-        if !dtype.contains('/') && !path.contains('/') == false {
-            (path.trim().to_string(), dtype.trim().to_string())
-        } else {
-            (spec.to_string(), String::new())
-        }
-    } else {
-        (spec.to_string(), String::new())
-    }
 }
 
 fn smart_sysfs_root() -> std::path::PathBuf {
@@ -780,8 +946,16 @@ fn scan_sysfs_smart_devices(root: &std::path::Path) -> Vec<(String, String)> {
 impl SmartManager {
     pub async fn refresh(&mut self) -> (bool, Result<(), String>) {
         let sysfs_root = smart_sysfs_root();
-        let sysfs_devices = scan_sysfs_smart_devices(&sysfs_root);
-        if !self.warned_missing_smartctl && smartctl_path().is_none() {
+        let sysfs_devices: Vec<SmartDevice> = scan_sysfs_smart_devices(&sysfs_root)
+            .into_iter()
+            .map(|(name, dtype)| SmartDevice {
+                name,
+                dtype,
+                explicit: false,
+            })
+            .collect();
+        let smartctl = smartctl_path();
+        if !self.warned_missing_smartctl && smartctl.is_none() {
             self.warned_missing_smartctl = true;
             let collecting = if sysfs_devices.is_empty() {
                 "none"
@@ -789,9 +963,12 @@ impl SmartManager {
                 "\"eMMC/mdraid only\""
             };
             log::info!(
-                "smartctl not found. Install smartmontools or use the henrygd/beszel-agent:alpine image for SMART collecting={collecting} err=exec: \"smartctl\": executable file not found in $PATH"
+                "smartctl not found. Install smartmontools for SMART collecting={collecting} err=exec: \"smartctl\": executable file not found in $PATH"
             );
         }
+        // SMART_DEVICES merges with the scan (it does not replace it), so
+        // adding one RAID member does not hide every scanned disk. An
+        // empty value, or one with no entries, disables SMART entirely.
         let mut configured = Vec::new();
         if let Some(raw) = get_env("SMART_DEVICES") {
             if raw.trim().is_empty() {
@@ -801,74 +978,12 @@ impl SmartManager {
             let separator = get_env("SMART_DEVICES_SEPARATOR")
                 .filter(|v| !v.is_empty())
                 .unwrap_or_else(|| ",".to_string());
-            for entry in raw.split(&separator) {
-                let entry = entry.trim();
-                if entry.is_empty() {
-                    continue;
-                }
-                let (path, dtype) = parse_device_spec(entry);
-                configured.push((path, dtype));
+            match parse_configured_devices(&raw, &separator) {
+                Ok(devices) => configured = devices,
+                Err(err) => return (false, Err(err)),
             }
         }
-        let mut scan_complete = true;
-        let mut devices = Vec::new();
-        if configured.is_empty() && smartctl_path().is_some() {
-            match run_command(
-                "smartctl",
-                &["--scan-open", "--json"],
-                Duration::from_secs(10),
-            )
-            .await
-            {
-                Ok((out, _, _)) => {
-                    if let Ok(value) = serde_json::from_str::<Value>(&out) {
-                        if let Some(arr) = value.get("devices").and_then(|v| v.as_array()) {
-                            for dev in arr {
-                                let name = json_str(dev, "name").to_string();
-                                let dtype = json_str(dev, "type").to_string();
-                                if name.is_empty() {
-                                    continue;
-                                }
-                                let normalized = if dtype.is_empty() {
-                                    name.clone()
-                                } else {
-                                    format!("{name}::{dtype}")
-                                };
-                                let (path, dt) = parse_device_spec(&normalized);
-                                devices.push((path, dt));
-                            }
-                        }
-                    }
-                }
-                Err(_) => scan_complete = false,
-            }
-            // If smartctl scan found nothing, try common sysfs block devices
-            // that are likely SMART-capable.
-            if devices.is_empty() {
-                if let Ok(entries) = std::fs::read_dir("/sys/block") {
-                    for e in entries.flatten() {
-                        let name = e.file_name().to_string_lossy().to_string();
-                        if name.starts_with("sd")
-                            || name.starts_with("nvme")
-                            || name.starts_with("hd")
-                        {
-                            devices.push((format!("/dev/{name}"), String::new()));
-                        }
-                    }
-                }
-            }
-        } else {
-            devices = configured;
-        }
-        for device in sysfs_devices {
-            if !devices.contains(&device) {
-                devices.push(device);
-            }
-        }
-
-        let mut data = BTreeMap::new();
-        let mut complete = scan_complete;
-        let excluded: std::collections::HashSet<String> = get_env("EXCLUDE_SMART")
+        let excluded: HashSet<String> = get_env("EXCLUDE_SMART")
             .map(|v| {
                 v.split(',')
                     .map(|e| e.trim().to_string())
@@ -876,46 +991,151 @@ impl SmartManager {
                     .collect()
             })
             .unwrap_or_default();
-        for (path, dtype) in devices {
-            if excluded.contains(&path) {
+
+        // Scan results (including failures) are cached for 30 minutes,
+        // like Go; sysfs devices are rescanned every refresh.
+        let (mut scanned, scan_complete) = match &self.scan_cache {
+            Some((at, devices, complete))
+                if at.elapsed() < Duration::from_secs(30 * 60) =>
+            {
+                (devices.clone(), *complete)
+            }
+            _ => {
+                let mut devices = Vec::new();
+                let mut complete = true;
+                if let Some(smartctl) = &smartctl {
+                    let program = smartctl.to_string_lossy().to_string();
+                    match run_command_with_status(
+                        &program,
+                        &["--scan", "-j"],
+                        Duration::from_secs(10),
+                    )
+                    .await
+                    {
+                        Ok((out, _, code)) => {
+                            let parsed = serde_json::from_str::<Value>(&out).ok();
+                            match parsed
+                                .as_ref()
+                                .and_then(|v| v.get("devices"))
+                                .and_then(|v| v.as_array())
+                            {
+                                Some(arr) if code == Some(0) => {
+                                    for dev in arr {
+                                        let name = json_str(dev, "name").to_string();
+                                        if name.is_empty() {
+                                            continue;
+                                        }
+                                        devices.push(SmartDevice {
+                                            name,
+                                            dtype: json_str(dev, "type").to_string(),
+                                            explicit: false,
+                                        });
+                                    }
+                                }
+                                _ => complete = false,
+                            }
+                        }
+                        Err(_) => complete = false,
+                    }
+                }
+                self.scan_cache = Some((std::time::Instant::now(), devices.clone(), complete));
+                (devices, complete)
+            }
+        };
+        scanned.extend(sysfs_devices);
+        let devices = merge_devices(scanned, configured);
+
+        let mut data = BTreeMap::new();
+        let mut complete = scan_complete;
+        for device in devices {
+            if excluded.contains(&device.name) {
                 continue;
             }
-            if dtype == "emmc" || dtype == "mmc" || dtype == "mdraid" {
-                let result = if dtype == "mdraid" {
-                    read_mdraid_smart_data(&sysfs_root, &path)
+            if device.dtype == "emmc" || device.dtype == "mmc" || device.dtype == "mdraid" {
+                let result = if device.dtype == "mdraid" {
+                    read_mdraid_smart_data(&sysfs_root, &device.name)
                 } else {
-                    read_emmc_smart_data(&sysfs_root, &path)
+                    read_emmc_smart_data(&sysfs_root, &device.name)
                 };
                 match result {
                     Some((key, parsed)) => {
-                        if !data.contains_key(&key) {
-                            data.insert(key, parsed);
-                        }
+                        data.entry(key).or_insert(parsed);
                     }
                     None => complete = false,
                 }
                 continue;
             }
-            let mut args: Vec<&str> = vec!["-a", "-j", "--nocheck=standby"];
-            if !dtype.is_empty() {
-                args.push("-d");
-                args.push(&dtype);
-            }
-            args.push(&path);
-            let Ok((out, _, _)) = run_command("smartctl", &args, Duration::from_secs(15)).await
-            else {
+            let Some(smartctl) = &smartctl else {
                 complete = false;
                 continue;
             };
-            // smartctl may exit non-zero for bitmask warnings yet still emit valid JSON.
-            match parse_smartctl(&out, &dtype) {
-                Some(parsed) => {
-                    let key = parsed.serial_number.clone();
-                    if !data.contains_key(&key) {
-                        data.insert(key, parsed);
-                    }
+            let program = smartctl.to_string_lossy().to_string();
+            let target_key = format!("{}|{}", device.name, device.dtype);
+            let ata = device.dtype.eq_ignore_ascii_case("ata");
+            let mut collected: Option<SmartData> = None;
+            let mut standby = false;
+            for (path, dtype) in attempts_for(&device, &excluded) {
+                let args = smartctl_args(&path, &dtype, ata, true);
+                let arg_refs: Vec<&str> = args.iter().map(|a| a.as_str()).collect();
+                let Ok((out, _, code)) =
+                    run_command_with_status(&program, &arg_refs, Duration::from_secs(15)).await
+                else {
+                    continue;
+                };
+                if let Some(parsed) = parse_smartctl(&out, &dtype) {
+                    collected = Some(parsed);
+                    break;
                 }
-                None => complete = false,
+                if is_standby(&out, code) {
+                    standby = true;
+                    // Wake a disk once per run so it is collected at least
+                    // once; after that, reuse the last reading while it
+                    // sleeps instead of dropping it from the hub.
+                    if !self.last.contains_key(&target_key)
+                        && !self.woken.contains(&target_key)
+                    {
+                        self.woken.insert(target_key.clone());
+                        log::info!(
+                            "smartctl waking device in standby for first collection device={path}"
+                        );
+                        let wake_args = smartctl_args(&path, &dtype, ata, false);
+                        let wake_refs: Vec<&str> =
+                            wake_args.iter().map(|a| a.as_str()).collect();
+                        if let Ok((wake_out, _, _)) = run_command_with_status(
+                            &program,
+                            &wake_refs,
+                            Duration::from_secs(15),
+                        )
+                        .await
+                        {
+                            if let Some(parsed) = parse_smartctl(&wake_out, &dtype) {
+                                collected = Some(parsed);
+                                standby = false;
+                                break;
+                            }
+                        }
+                        // The disk is awake now; remaining attempts can run.
+                        standby = false;
+                        continue;
+                    }
+                    break;
+                }
+            }
+            match collected {
+                Some(parsed) => {
+                    self.last.insert(target_key, parsed.clone());
+                    data.entry(parsed.serial_number.clone()).or_insert(parsed);
+                }
+                None => {
+                    if standby {
+                        if let Some(prev) = self.last.get(&target_key) {
+                            data.entry(prev.serial_number.clone())
+                                .or_insert_with(|| prev.clone());
+                            continue;
+                        }
+                    }
+                    complete = false;
+                }
             }
         }
         let had = !data.is_empty();
@@ -995,5 +1215,55 @@ mod tests {
             .attributes
             .iter()
             .any(|attr| attr.name == "FaultyDisks" && attr.raw_value == 1));
+    }
+
+    #[test]
+    fn configured_devices_merge_with_scan() {
+        let scanned = vec![
+            SmartDevice { name: "/dev/sda".into(), dtype: "ata".into(), explicit: false },
+            SmartDevice { name: "/dev/sdb".into(), dtype: "scsi".into(), explicit: false },
+        ];
+        // Adding one RAID member keeps the scanned disks.
+        let configured = parse_configured_devices("/dev/sg0:sat", ",").unwrap();
+        let merged = merge_devices(scanned.clone(), configured);
+        assert_eq!(merged.len(), 3);
+        // A configured type replaces the scanned entry for the same path.
+        let configured = parse_configured_devices("/dev/sdb:SAT", ",").unwrap();
+        assert_eq!(configured[0].dtype, "sat");
+        assert!(configured[0].explicit);
+        let merged = merge_devices(scanned, configured);
+        assert_eq!(merged.len(), 2);
+        assert_eq!(merged[1].dtype, "sat");
+        // No entries disables; a nameless entry is an error.
+        assert!(parse_configured_devices(",,,", ",").is_err());
+        assert!(parse_configured_devices(":sat", ",").is_err());
+        // Bare name without slash still parses name and type.
+        let configured = parse_configured_devices("sda:sat", ",").unwrap();
+        assert_eq!(configured[0].name, "sda");
+    }
+
+    #[test]
+    fn smart_attempts_match_go_fallbacks() {
+        let excluded = HashSet::new();
+        let scsi = SmartDevice { name: "/dev/sdb".into(), dtype: "scsi".into(), explicit: false };
+        assert_eq!(
+            attempts_for(&scsi, &excluded),
+            vec![
+                ("/dev/sdb".to_string(), String::new()),
+                ("/dev/sdb".to_string(), "sat".to_string())
+            ]
+        );
+        let explicit = SmartDevice { name: "/dev/sdb".into(), dtype: "scsi".into(), explicit: true };
+        assert_eq!(attempts_for(&explicit, &excluded).len(), 1);
+        let nvme = SmartDevice { name: "/dev/nvme0".into(), dtype: "nvme".into(), explicit: false };
+        assert_eq!(
+            attempts_for(&nvme, &excluded),
+            vec![
+                ("/dev/nvme0".to_string(), "nvme".to_string()),
+                ("/dev/nvme0n1".to_string(), "nvme".to_string())
+            ]
+        );
+        assert!(is_standby("Device is in STANDBY mode", Some(2)));
+        assert!(!is_standby("Device is in STANDBY mode", Some(0)));
     }
 }
