@@ -10,7 +10,7 @@
 //! (runtime PM / D3cold) checks match the Go agent so polling does not
 //! wake idle cards out of RTD3.
 
-use crate::config::{get_env, round_two};
+use crate::config::{bytes_to_megabytes, get_env, round_two};
 use crate::wire::GPUData;
 use std::collections::{BTreeMap, HashMap};
 use std::io::{BufRead, BufReader};
@@ -272,6 +272,16 @@ impl GpuManager {
                     ..Default::default()
                 }
             };
+            if delta_count > 0 {
+                // Usage is the busiest of overall utilization and any
+                // engine (Intel engines, nvtop media engines), like Go.
+                let busiest_engine = avg
+                    .engines
+                    .values()
+                    .copied()
+                    .fold(0.0f64, f64::max);
+                avg.usage = round_two(avg.usage.max(busiest_engine));
+            }
             if name_counts.get(&gpu.name).copied().unwrap_or(0) > 1 {
                 avg.name = format!("{} {}", gpu.name, id);
             }
@@ -298,10 +308,28 @@ fn which(program: &str) -> bool {
         .map(|paths| {
             std::env::split_paths(&paths).any(|dir| {
                 let candidate = dir.join(program);
-                candidate.is_file()
+                if is_executable_file(&candidate) {
+                    return true;
+                }
+                cfg!(windows) && is_executable_file(&dir.join(format!("{program}.exe")))
             })
         })
         .unwrap_or(false)
+}
+
+fn is_executable_file(path: &std::path::Path) -> bool {
+    if !path.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        return std::fs::metadata(path)
+            .map(|m| m.permissions().mode() & 0o111 != 0)
+            .unwrap_or(false);
+    }
+    #[cfg(not(unix))]
+    true
 }
 
 fn selected_collectors() -> Vec<String> {
@@ -827,10 +855,6 @@ mod nvml {
 // AMD (rocm-smi + sysfs), Intel (intel_gpu_top + sysfs), nvtop, tegrastats
 // ---------------------------------------------------------------------------
 
-fn bytes_to_megabytes(bytes: f64) -> f64 {
-    bytes / 1_000_000.0
-}
-
 fn read_sysfs_f64(path: &std::path::Path) -> Option<f64> {
     std::fs::read_to_string(path).ok()?.trim().parse().ok()
 }
@@ -967,7 +991,12 @@ fn lookup_amdgpu_name(device_id: &str, revision: &str) -> Option<String> {
 }
 
 fn normalize_amd_name(name: &str) -> String {
-    name.strip_prefix("AMD ").unwrap_or(name).trim().to_string()
+    // Go trims standard suffixes and keeps the "AMD " prefix.
+    let mut name = name.trim();
+    for suffix in [" Graphics", " Series"] {
+        name = name.strip_suffix(suffix).unwrap_or(name);
+    }
+    name.to_string()
 }
 
 fn run_amd_sysfs(manager: GpuManager) {
@@ -1280,12 +1309,16 @@ pub fn parse_intel_gpu_top_sample(value: &serde_json::Value) -> Option<GpuSample
 }
 
 fn intel_engine_class(key: &str) -> String {
-    // Keys look like "Render/3D/0", "Blitter/0", "Video/0", "VideoEnhance/0".
-    let class = key.split('/').next().unwrap_or(key);
-    match class {
-        "Render" => "3D".to_string(),
-        other => other.to_string(),
+    // Keys are class names ("Render/3D", "Video") in class view, which
+    // JSON output uses by default since v1.28, and instance names
+    // ("Render/3D/0", "Video/1") in physical view, which older versions
+    // use. Strip only a trailing numeric instance, like Go.
+    if let Some((class, instance)) = key.rsplit_once('/') {
+        if !instance.is_empty() && instance.bytes().all(|b| b.is_ascii_digit()) {
+            return class.to_string();
+        }
     }
+    key.to_string()
 }
 
 fn run_intel_gpu_top(manager: GpuManager) {
@@ -1664,7 +1697,7 @@ mod tests {
         assert_eq!(samples.len(), 1);
         assert_eq!(samples[0].name, "Radeon RX 7900");
         assert_eq!(samples[0].usage, 42.0);
-        assert_eq!(samples[0].memory_used, 2000.0);
+        assert_eq!(samples[0].memory_used, 1907.35);
         assert_eq!(samples[0].power, 180.0);
     }
 
@@ -1687,7 +1720,7 @@ mod tests {
         let sample = parse_intel_gpu_top_sample(&value).unwrap();
         assert_eq!(sample.power, 12.5);
         assert_eq!(sample.power_pkg, 30.0);
-        assert_eq!(sample.engines["3D"], 40.0);
+        assert_eq!(sample.engines["Render/3D"], 40.0);
     }
 
     #[test]
