@@ -39,8 +39,13 @@ RUN touch src/main.rs src/lib.rs \
 # -----------------------------------------------------------------------------
 FROM debian:bookworm-slim
 
-RUN apt-get update \
-    && apt-get install -y --no-install-recommends ca-certificates \
+# smartmontools + ZFS utilities for SMART/ZFS monitoring (without them
+# those sections silently collect nothing), libdrm-common for the
+# amdgpu.ids GPU name table. zfsutils-linux is in contrib.
+RUN sed -i 's/Components: main/Components: main contrib/' /etc/apt/sources.list.d/debian.sources \
+    && apt-get update \
+    && apt-get install -y --no-install-recommends \
+       ca-certificates smartmontools zfsutils-linux libdrm-common \
     && rm -rf /var/lib/apt/lists/*
 
 COPY --from=builder /beszel-agent /usr/local/bin/beszel-agent

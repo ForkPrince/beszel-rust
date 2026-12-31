@@ -34,12 +34,16 @@ RUN touch src/main.rs src/lib.rs \
 FROM debian:bookworm-slim AS tools-builder
 RUN sed -i 's/Components: main/Components: main contrib/' /etc/apt/sources.list.d/debian.sources \
     && apt-get update \
-    && apt-get install -y --no-install-recommends smartmontools zfsutils-linux \
+    && apt-get install -y --no-install-recommends smartmontools zfsutils-linux libdrm-common \
     && rm -rf /var/lib/apt/lists/*
 RUN set -eux; \
     mkdir -p /out/rootfs/usr/share /out/rootfs/usr/sbin; \
     if [ -d /usr/share/smartmontools ]; then \
       cp -a /usr/share/smartmontools /out/rootfs/usr/share/; \
+    fi; \
+    if [ -f /usr/share/libdrm/amdgpu.ids ]; then \
+      mkdir -p /out/rootfs/usr/share/libdrm; \
+      cp -a /usr/share/libdrm/amdgpu.ids /out/rootfs/usr/share/libdrm/; \
     fi; \
     for bin in /usr/sbin/smartctl /usr/sbin/zpool /usr/sbin/zfs; do \
       cp -v "$bin" "/out/rootfs$bin"; \
