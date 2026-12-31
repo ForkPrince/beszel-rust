@@ -507,13 +507,25 @@ impl Agent {
         data.stats.wifi = network_result.wifi_signals;
         if cache_time_ms == CACHE_TIME_DEFAULT {
             inner.info.wifi = network_result.wifi;
-            for (iface, ap) in system::collect_wifi_aps() {
+            for (iface, ap) in system::collect_wifi_aps(network_result.wifi_aps.as_deref()) {
                 if let Some(signal) = ap.signal {
                     data.stats
                         .wifi
                         .insert(iface.clone(), signal.round().max(-128.0) as i8);
                 }
                 inner.info.wifi.insert(iface, ap);
+            }
+        } else {
+            // Real-time requests reuse the last AP snapshot for stats, like
+            // Go deriving stats signals from the full Wi-Fi snapshot.
+            for (iface, ap) in &inner.info.wifi {
+                if ap.ap {
+                    if let Some(signal) = ap.signal {
+                        data.stats
+                            .wifi
+                            .insert(iface.clone(), signal.round().max(-128.0) as i8);
+                    }
+                }
             }
         }
         data.info.wifi = inner.info.wifi.clone();

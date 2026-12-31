@@ -25,6 +25,8 @@ pub mod storage;
 #[cfg_attr(not(target_os = "linux"), allow(dead_code, unused_imports, unused_variables))]
 pub mod system;
 pub mod systemd;
+#[cfg(target_os = "linux")]
+pub mod wifi_linux;
 
 use std::time::Duration;
 

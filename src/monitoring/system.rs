@@ -493,12 +493,40 @@ fn parse_assoc_rssi(out: &str) -> Option<f64> {
     Some((sum as f64 / count as f64).round())
 }
 
-pub fn collect_wifi_aps() -> BTreeMap<String, WiFi> {
+/// OpenWrt AP readings via iwinfo. `aps` is the nl80211 AP inventory:
+/// `Some([])` skips iwinfo entirely, `Some(names)` queries only those
+/// interfaces, and `None` (unusable inventory) falls back to discovery.
+pub fn collect_wifi_aps(aps: Option<&[String]>) -> BTreeMap<String, WiFi> {
     let mut results = BTreeMap::new();
     if cfg!(not(target_os = "linux")) {
         return results;
     }
     if get_env("SKIP_WIFI").map(|v| v == "true").unwrap_or(false) || !has_iwinfo() {
+        return results;
+    }
+    if let Some(names) = aps {
+        if names.is_empty() {
+            return results;
+        }
+        for name in names {
+            let Some(out) = run_iwinfo(&[name, "info"]) else {
+                continue;
+            };
+            let Some(ssid) = parse_iwinfo_info(&out) else {
+                continue;
+            };
+            let signal =
+                run_iwinfo(&[name, "assoclist"]).and_then(|assoc| parse_assoc_rssi(&assoc));
+            results.insert(
+                name.clone(),
+                WiFi {
+                    ssid,
+                    signal,
+                    ap: true,
+                    profile: String::new(),
+                },
+            );
+        }
         return results;
     }
     let Some(out) = run_iwinfo(&[]) else {

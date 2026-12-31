@@ -58,6 +58,9 @@ pub struct NetworkResult {
     pub interface_errors: BTreeMap<String, [u64; 4]>,
     pub wifi_signals: BTreeMap<String, i8>,
     pub wifi: BTreeMap<String, WiFi>,
+    /// AP interface names from the nl80211 inventory: `None` requests
+    /// iwinfo discovery, `Some([])` means no APs and iwinfo is skipped.
+    pub wifi_aps: Option<Vec<String>>,
 }
 
 #[derive(Default)]
@@ -76,7 +79,15 @@ pub struct NetworkCollector {
     skip_wifi: bool,
     wifi_ifaces: Vec<String>,
     wifi_discovered_at: Option<Instant>,
+    wifi_snapshot: Option<WifiSnapshot>,
+    wifi_snapshot_at: Option<Instant>,
 }
+
+type WifiSnapshot = (
+    BTreeMap<String, i8>,
+    BTreeMap<String, WiFi>,
+    Option<Vec<String>>,
+);
 
 impl NetworkCollector {
     pub fn new() -> Self {
@@ -90,6 +101,8 @@ impl NetworkCollector {
             skip_wifi: get_env("SKIP_WIFI").map(|v| v == "true").unwrap_or(false),
             wifi_ifaces: Vec::new(),
             wifi_discovered_at: None,
+            wifi_snapshot: None,
+            wifi_snapshot_at: None,
         };
         c.initialize();
         c
@@ -216,33 +229,42 @@ impl NetworkCollector {
         }
         result.bandwidth = [total_sent, total_recv];
         result.interface_errors = self.error_counts(cache_time_ms, ms_elapsed, &all);
-        let (wifi_signals, wifi) = if self.skip_wifi {
-            (Default::default(), Default::default())
-        } else {
-            let stale = self
-                .wifi_discovered_at
+        // Wi-Fi collection dumps the BSS cache on Linux and spawns a process
+        // on macOS, so refresh on the default interval (or when the snapshot
+        // is a minute old) and reuse it for real-time requests, like Go.
+        let wifi_due = self.wifi_snapshot.is_none()
+            || cache_time_ms == crate::DEFAULT_DATA_CACHE_TIME_MS
+            || self
+                .wifi_snapshot_at
                 .map(|t| t.elapsed() >= std::time::Duration::from_secs(60))
                 .unwrap_or(true);
-            if stale {
-                self.wifi_ifaces = discover_wifi_ifaces();
-                self.wifi_discovered_at = Some(Instant::now());
-            }
-            #[cfg(any(target_os = "windows", target_os = "macos"))]
-            {
-                let wifi = crate::monitoring::platform::wifi();
-                let signals = wifi
-                    .iter()
-                    .filter_map(|(name, reading)| {
-                        reading.signal.map(|db| (name.clone(), db.round() as i8))
-                    })
-                    .collect();
-                (signals, wifi)
-            }
-            #[cfg(not(any(target_os = "windows", target_os = "macos")))]
-            collect_wifi(&self.wifi_ifaces)
-        };
+        if wifi_due {
+            self.wifi_snapshot = Some(if self.skip_wifi {
+                (Default::default(), Default::default(), Some(Vec::new()))
+            } else {
+                let stale = self
+                    .wifi_discovered_at
+                    .map(|t| t.elapsed() >= std::time::Duration::from_secs(60))
+                    .unwrap_or(true);
+                if stale {
+                    self.wifi_ifaces = discover_wifi_ifaces();
+                    self.wifi_discovered_at = Some(Instant::now());
+                }
+                #[cfg(any(target_os = "windows", target_os = "macos"))]
+                {
+                    let wifi = crate::monitoring::platform::wifi();
+                    let signals = wifi_signals(&wifi);
+                    (signals, wifi, Some(Vec::new()))
+                }
+                #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+                collect_wifi(&self.wifi_ifaces)
+            });
+            self.wifi_snapshot_at = Some(Instant::now());
+        }
+        let (wifi_signals, wifi, wifi_aps) = self.wifi_snapshot.clone().unwrap_or_default();
         result.wifi_signals = wifi_signals;
         result.wifi = wifi;
+        result.wifi_aps = wifi_aps;
         result
     }
 
@@ -293,74 +315,106 @@ fn discover_wifi_ifaces() -> Vec<String> {
     ifaces
 }
 
-fn collect_wifi(ifaces: &[String]) -> (BTreeMap<String, i8>, BTreeMap<String, WiFi>) {
-    let mut signals = BTreeMap::new();
-    let mut wifi = BTreeMap::new();
-    // Prefer `iw` if available: it gives association state, SSID, and dBm.
+fn wifi_signals(wifi: &BTreeMap<String, WiFi>) -> BTreeMap<String, i8> {
+    wifi.iter()
+        .filter_map(|(name, reading)| {
+            reading
+                .signal
+                .map(|db| (name.clone(), db.round().max(-128.0) as i8))
+        })
+        .collect()
+}
+
+fn collect_wifi(ifaces: &[String]) -> WifiSnapshot {
+    // Primary path is nl80211 directly, like the Go agent: it needs no
+    // external binary, so it works in the Docker image (which has no `iw`)
+    // and on minimal installs. Only an unusable nl80211 inventory falls
+    // back to `iw` and /proc, so a disconnected station stays disconnected.
+    #[cfg(target_os = "linux")]
     {
-        for iface in ifaces {
-            let iface = iface.clone();
-            if let Ok(output) = std::process::Command::new("iw")
-                .args(["dev", &iface, "link"])
-                .output()
-            {
-                if output.status.success() {
-                    let text = String::from_utf8_lossy(&output.stdout);
-                    if text.contains("Connected") {
-                        let mut ssid = String::new();
-                        let mut signal = None;
-                        for line in text.lines() {
-                            let line = line.trim();
-                            if let Some(v) = line.strip_prefix("SSID:") {
-                                ssid = v.trim().to_string();
-                            } else if let Some(v) = line.strip_prefix("signal:") {
-                                if let Some(num) = v.split_whitespace().next() {
-                                    if let Ok(db) = num.parse::<f64>() {
-                                        if (-150.0..0.0).contains(&db) {
-                                            signal = Some(db);
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                        if let Some(db) = signal {
-                            signals.insert(iface.clone(), db.round() as i8);
-                        }
-                        wifi.insert(
-                            iface,
-                            WiFi {
-                                ssid,
-                                signal,
-                                ap: false,
-                                profile: String::new(),
-                            },
-                        );
-                        continue;
-                    }
+        let (readings, aps) = crate::monitoring::wifi_linux::collect();
+        if let Some(wifi) = readings {
+            let signals = wifi_signals(&wifi);
+            return (signals, wifi, aps);
+        }
+    }
+    let mut wifi = BTreeMap::new();
+    for iface in ifaces {
+        if let Ok(output) = std::process::Command::new("iw")
+            .args(["dev", iface, "link"])
+            .output()
+        {
+            if output.status.success() {
+                let text = String::from_utf8_lossy(&output.stdout);
+                if let Some(reading) = parse_iw_link(&text) {
+                    wifi.insert(iface.clone(), reading);
                 }
+                // `iw` answered: connected or not, its word is final.
+                continue;
             }
-            // Fallback to /proc/net/wireless RSSI (dBm).
-            if let Ok(raw) = fs::read_to_string("/proc/net/wireless") {
-                for line in raw.lines().skip(2) {
-                    if let Some((name, rest)) = line.split_once(':') {
-                        if name.trim() == iface {
-                            let fields: Vec<&str> = rest.split_whitespace().collect();
-                            if let Some(level) = fields.get(1) {
-                                if let Ok(v) = level.trim_end_matches('.').parse::<f64>() {
-                                    if (-150.0..0.0).contains(&v) {
-                                        signals.insert(iface.clone(), v.round() as i8);
-                                    }
-                                }
-                            }
-                        }
-                    }
+        }
+        if let Ok(raw) = fs::read_to_string("/proc/net/wireless") {
+            if let Some(signal) = parse_proc_net_wireless(&raw, iface) {
+                wifi.insert(
+                    iface.clone(),
+                    WiFi {
+                        signal: Some(signal),
+                        ..Default::default()
+                    },
+                );
+            }
+        }
+    }
+    let signals = wifi_signals(&wifi);
+    (signals, wifi, None)
+}
+
+fn parse_iw_link(text: &str) -> Option<WiFi> {
+    if !text.contains("Connected to") {
+        return None;
+    }
+    let mut reading = WiFi::default();
+    for line in text.lines() {
+        let line = line.trim();
+        if let Some(v) = line.strip_prefix("SSID:") {
+            reading.ssid = v.trim().to_string();
+        } else if let Some(v) = line.strip_prefix("signal:") {
+            if let Some(db) = v
+                .split_whitespace()
+                .next()
+                .and_then(|num| num.parse::<f64>().ok())
+            {
+                if (-150.0..0.0).contains(&db) {
+                    reading.signal = Some(db);
                 }
             }
         }
     }
-    (signals, wifi)
+    Some(reading)
 }
 
+/// /proc/net/wireless columns after the interface name are
+/// `status link level noise ...`: link is quality (0-70ish), level is the
+/// RSSI in dBm. Reading link here was the old bug: a positive quality value
+/// never passed the dBm range check, so the fallback never reported.
+fn parse_proc_net_wireless(content: &str, iface: &str) -> Option<f64> {
+    for line in content.lines().skip(2) {
+        let Some((name, rest)) = line.split_once(':') else {
+            continue;
+        };
+        if name.trim() != iface {
+            continue;
+        }
+        let fields: Vec<&str> = rest.split_whitespace().collect();
+        let level = fields.get(2)?;
+        let value = level.trim_end_matches('.').parse::<f64>().ok()?;
+        if (-150.0..0.0).contains(&value) {
+            return Some(value);
+        }
+        return None;
+    }
+    None
+}
 
 pub fn tcp_connections() -> [u32; 3] {
     if cfg!(not(target_os = "linux")) {
@@ -461,6 +515,23 @@ mod tests {
             parse_tcp_connections("sockets: used 5\nUDP: inuse 1 mem 0\n", None, SNMP),
             None
         );
+    }
+
+    #[test]
+    fn proc_net_wireless_level_not_link_quality() {
+        let content = "Inter-| sta-|   Quality        |   Discarded packets               | Missed | WE\n face | tus | link level noise |  nwid  crypt   frag  retry   misc | beacon | 22\n wlan0: 0000   70.  -40.  -256        0      0      0      0      0        0\n wlan1: 0000    0.    0.  -256        0      0      0      0      0        0\n";
+        assert_eq!(parse_proc_net_wireless(content, "wlan0"), Some(-40.0));
+        assert_eq!(parse_proc_net_wireless(content, "wlan1"), None);
+        assert_eq!(parse_proc_net_wireless(content, "wlan2"), None);
+    }
+
+    #[test]
+    fn iw_link_parsing() {
+        let connected = "Connected to 02:00:00:00:00:01 (on wlan0)\n\tSSID: Home Net\n\tfreq: 5180\n\tsignal: -52 dBm\n\tsignal avg: -54 dBm\n";
+        let reading = parse_iw_link(connected).unwrap();
+        assert_eq!(reading.ssid, "Home Net");
+        assert_eq!(reading.signal, Some(-52.0));
+        assert!(parse_iw_link("Not connected.\n").is_none());
     }
 
     #[test]
