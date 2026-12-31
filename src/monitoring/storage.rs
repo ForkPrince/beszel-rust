@@ -1073,6 +1073,23 @@ fn btrfs_dev_info(path: &str, devid: u64) -> Result<(u64, bool), std::io::Error>
     }
 }
 
+fn format_btrfs_uuid(id: [u8; 16]) -> String {
+    let hex = |bytes: &[u8]| {
+        bytes
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>()
+    };
+    format!(
+        "{}-{}-{}-{}-{}",
+        hex(&id[0..4]),
+        hex(&id[4..6]),
+        hex(&id[6..8]),
+        hex(&id[8..10]),
+        hex(&id[10..16])
+    )
+}
+
 pub fn btrfs_mount_id(path: &str) -> String {
     if path.is_empty() {
         return String::new();
@@ -1080,24 +1097,7 @@ pub fn btrfs_mount_id(path: &str) -> String {
     let Some(info) = btrfs_fs_info(path) else {
         return String::new();
     };
-    let id = info.fsid;
-    format!(
-        "{:02x?}{:02x?}{:02x?}{:02x?}",
-        &id[0..4],
-        &id[4..6],
-        &id[6..8],
-        &id[8..10]
-    )
-    .replace(['[', ']', ',', ' '], "")
-    .chars()
-    .enumerate()
-    .fold(String::new(), |mut acc, (i, ch)| {
-        if i == 8 || i == 12 || i == 16 || i == 20 {
-            acc.push('-');
-        }
-        acc.push(ch);
-        acc
-    })
+    format_btrfs_uuid(info.fsid)
 }
 
 fn statfs_usage(path: &str) -> Result<(u64, u64), std::io::Error> {
@@ -1985,6 +1985,43 @@ mod tests {
         assert_eq!(kstat_root(&spl, &lpl), lpl);
         std::fs::create_dir_all(&spl).unwrap();
         assert_eq!(kstat_root(&spl, &lpl), spl);
+    }
+
+    #[test]
+    fn btrfs_uuid_is_full_16_bytes() {
+        let id: [u8; 16] = [
+            0x12, 0x34, 0x56, 0x78, 0x9a, 0xbc, 0xde, 0xf0, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66,
+            0x77, 0x88,
+        ];
+        assert_eq!(
+            format_btrfs_uuid(id),
+            "12345678-9abc-def0-1122-334455667788"
+        );
+    }
+
+    #[test]
+    fn duplicate_charts_match_root_and_custom_named() {
+        let mut manager = StoragePoolManager::new();
+        manager.btrfs.pool_data = vec![PoolStat {
+            display_name: String::new(),
+            mount_id: "uuid-1".to_string(),
+            io_device: "sda2".to_string(),
+            raw: false,
+            name: "b:uuid-1".to_string(),
+            size: 0,
+            alloc: 0,
+            free: 0,
+            health: String::new(),
+        }];
+        let mut stats = Stats::default();
+        stats
+            .zfs_pools
+            .insert("b:uuid-1".to_string(), Default::default());
+        // root filesystem (device key, not display name) duplicates the pool
+        let filesystems = vec![("sda2".to_string(), "/".to_string())];
+        manager.mark_duplicate_charts(&mut stats, &filesystems, |_| "uuid-1".to_string());
+        assert!(stats.zfs_pools["b:uuid-1"].hide_usage);
+        assert!(stats.zfs_pools["b:uuid-1"].hide_io);
     }
 
     #[test]

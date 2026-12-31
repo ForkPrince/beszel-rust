@@ -40,6 +40,9 @@ pub struct DiskResult {
     pub root_inodes_used: f64,
     pub root_name: String,
     pub extra: BTreeMap<String, FsStats>,
+    // Every tracked filesystem as (device key, mountpoint) with a known
+    // total, root included, for storage duplicate-chart matching.
+    pub filesystems: Vec<(String, String)>,
     pub disk_io: [u64; 2],
     pub disk_io_total: [u64; 2],
     pub disk_io_stats: [f64; 6],
@@ -948,6 +951,11 @@ impl DiskCollector {
         }
 
         for (name, stats) in &self.fs_stats {
+            if stats.fs.disk_total > 0.0 {
+                result
+                    .filesystems
+                    .push((name.clone(), stats.mountpoint.clone()));
+            }
             if stats.root || stats.fs.disk_total <= 0.0 {
                 continue;
             }

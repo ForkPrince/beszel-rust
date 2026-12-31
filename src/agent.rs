@@ -503,11 +503,7 @@ impl Agent {
         data.stats.inodes_used = disk_result.root_inodes_used;
 
         inner.storage.update(&mut data.stats).await;
-        let filesystems: Vec<(String, String)> = disk_result
-            .extra
-            .iter()
-            .map(|(key, fs)| (key.clone(), fs.mountpoint.clone()))
-            .collect();
+        let filesystems = disk_result.filesystems.clone();
         inner
             .storage
             .mark_duplicate_charts(&mut data.stats, &filesystems, btrfs_mount_id);
