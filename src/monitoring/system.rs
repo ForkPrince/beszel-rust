@@ -177,7 +177,12 @@ pub fn cpu_summary() -> CpuInfoSummary {
             logical = c.get() as i64;
         }
     }
-    let sockets = physical_ids.len() as i64;
+    // PhysicalID is only a socket id on x86 Linux; Go reports 0 else.
+    let sockets = if cfg!(any(target_arch = "x86_64", target_arch = "x86")) {
+        physical_ids.len() as i64
+    } else {
+        0
+    };
     let mut cores = if !core_keys.is_empty() {
         core_keys.len() as i64
     } else if cores_per_socket > 0 && sockets > 0 {

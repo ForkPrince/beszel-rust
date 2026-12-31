@@ -51,6 +51,131 @@ fn read_nic_counters() -> BTreeMap<String, NicCounters> {
     }
 }
 
+/// Jetson nvethernet sysfs byte counters are inflated; Go replaces
+/// them with the MAC octet counters from ethtool stats.
+#[cfg(target_os = "linux")]
+fn is_nvidia_ethernet(name: &str) -> bool {
+    if name.is_empty() || name.contains('/') {
+        return false;
+    }
+    std::fs::read_link(format!("/sys/class/net/{name}/device/driver"))
+        .map(|target| {
+            target
+                .file_name()
+                .map(|n| n == "nvethernet")
+                .unwrap_or(false)
+        })
+        .unwrap_or(false)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn is_nvidia_ethernet(_name: &str) -> bool {
+    false
+}
+
+fn ethtool_counter(
+    stats: &std::collections::HashMap<String, u64>,
+    low_key: &str,
+    high_key: &str,
+) -> Option<u64> {
+    let low = *stats.get(low_key)?;
+    let Some(high) = stats.get(high_key) else {
+        return Some(low);
+    };
+    // Low register accumulates past 32 bits; add, don't OR.
+    if *high > (u64::MAX - low) >> 32 {
+        return None;
+    }
+    Some((high << 32) + low)
+}
+
+#[cfg(target_os = "linux")]
+fn correct_nvethernet_counters(name: &str, counters: &mut NicCounters) {
+    let Some(stats) = ethtool_stats(name) else {
+        return;
+    };
+    let (Some(tx), Some(rx)) = (
+        ethtool_counter(&stats, "mmc_tx_octetcount_gb", "mmc_tx_octetcount_gb_h"),
+        ethtool_counter(&stats, "mmc_rx_octetcount_gb", "mmc_rx_octetcount_gb_h"),
+    ) else {
+        return;
+    };
+    counters.sent = tx;
+    counters.recv = rx;
+}
+
+#[cfg(not(target_os = "linux"))]
+fn correct_nvethernet_counters(_name: &str, _counters: &mut NicCounters) {}
+
+/// ETHTOOL_GDRVINFO/GSTRINGS/GSTATS via SIOCETHTOOL, like the Go
+/// ethtool library. Returns stat name -> value.
+#[cfg(target_os = "linux")]
+fn ethtool_stats(name: &str) -> Option<std::collections::HashMap<String, u64>> {
+    const SIOCETHTOOL: libc::Ioctl = 0x8946;
+    #[repr(C)]
+    struct Ifreq {
+        name: [u8; 16],
+        data: *mut u8,
+        _pad: [u8; 16],
+    }
+    let fd = unsafe { libc::socket(libc::AF_INET, libc::SOCK_DGRAM, 0) };
+    if fd < 0 {
+        return None;
+    }
+    let ioctl = |buf: &mut [u8]| -> bool {
+        let mut req = Ifreq {
+            name: [0; 16],
+            data: buf.as_mut_ptr(),
+            _pad: [0; 16],
+        };
+        let bytes = name.as_bytes();
+        if bytes.len() >= 16 {
+            return false;
+        }
+        req.name[..bytes.len()].copy_from_slice(bytes);
+        unsafe { libc::ioctl(fd, SIOCETHTOOL, &mut req) == 0 }
+    };
+    let result = (|| {
+        // ethtool_drvinfo: n_stats at offset 180.
+        let mut drvinfo = [0u8; 256];
+        drvinfo[..4].copy_from_slice(&0x03u32.to_ne_bytes());
+        if !ioctl(&mut drvinfo) {
+            return None;
+        }
+        let n_stats = u32::from_ne_bytes(drvinfo[180..184].try_into().ok()?) as usize;
+        if n_stats == 0 || n_stats > 8192 {
+            return None;
+        }
+        // ethtool_gstrings {cmd, string_set=ETH_SS_STATS(1), len, data}
+        let mut strings = vec![0u8; 12 + n_stats * 32];
+        strings[..4].copy_from_slice(&0x1bu32.to_ne_bytes());
+        strings[4..8].copy_from_slice(&1u32.to_ne_bytes());
+        strings[8..12].copy_from_slice(&(n_stats as u32).to_ne_bytes());
+        if !ioctl(&mut strings) {
+            return None;
+        }
+        // ethtool_stats {cmd, n_stats, data[]}
+        let mut values = vec![0u8; 8 + n_stats * 8];
+        values[..4].copy_from_slice(&0x1du32.to_ne_bytes());
+        values[4..8].copy_from_slice(&(n_stats as u32).to_ne_bytes());
+        if !ioctl(&mut values) {
+            return None;
+        }
+        let mut out = std::collections::HashMap::new();
+        for i in 0..n_stats {
+            let raw = &strings[12 + i * 32..12 + (i + 1) * 32];
+            let end = raw.iter().position(|b| *b == 0).unwrap_or(32);
+            let key = String::from_utf8_lossy(&raw[..end]).into_owned();
+            let value =
+                u64::from_ne_bytes(values[8 + i * 8..16 + i * 8].try_into().ok()?);
+            out.insert(key, value);
+        }
+        Some(out)
+    })();
+    unsafe { libc::close(fd) };
+    result
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct NetworkResult {
     pub bandwidth: [u64; 2],
@@ -111,11 +236,15 @@ impl NetworkCollector {
     fn initialize(&mut self) {
         self.valid.clear();
         let all = read_nic_counters();
-        for (name, counters) in all {
+        for (name, mut counters) in all {
+            let use_mac = is_nvidia_ethernet(&name);
+            if use_mac {
+                correct_nvethernet_counters(&name, &mut counters);
+            }
             if self.skip(&name, counters.recv, counters.sent) {
                 continue;
             }
-            self.valid.insert(name, false);
+            self.valid.insert(name, use_mac);
         }
         self.baselines.clear();
         self.error_counters.clear();
@@ -168,10 +297,13 @@ impl NetworkCollector {
         let mut total_recv = 0u64;
         let map = self.baselines.get_mut(&cache_time_ms).unwrap();
         for (name, use_mac) in self.valid.clone() {
-            let _ = use_mac;
-            let Some(cur) = all.get(&name) else {
+            let Some(cur) = all.get(&name).copied() else {
                 continue;
             };
+            let mut cur = cur;
+            if use_mac {
+                correct_nvethernet_counters(&name, &mut cur);
+            }
             let entry = map.entry(name.clone()).or_default();
             let elapsed_ms = entry
                 .at
@@ -542,4 +674,20 @@ mod tests {
         assert_eq!(eth0.errors, [5, 3, 6, 4]);
     }
 
+    #[test]
+    fn ethtool_mmc_counter_combining() {
+        let mut stats = std::collections::HashMap::new();
+        stats.insert("mmc_tx_octetcount_gb".to_string(), (1u64 << 32) + 5);
+        stats.insert("mmc_tx_octetcount_gb_h".to_string(), 2);
+        assert_eq!(
+            ethtool_counter(&stats, "mmc_tx_octetcount_gb", "mmc_tx_octetcount_gb_h"),
+            Some((2u64 << 32) + (1u64 << 32) + 5)
+        );
+        stats.remove("mmc_tx_octetcount_gb_h");
+        assert_eq!(
+            ethtool_counter(&stats, "mmc_tx_octetcount_gb", "mmc_tx_octetcount_gb_h"),
+            Some((1u64 << 32) + 5)
+        );
+        assert_eq!(ethtool_counter(&stats, "missing", "missing_h"), None);
+    }
 }

@@ -205,6 +205,27 @@ fn is_standby(output: &str, exit_code: Option<i32>) -> bool {
     upper.contains("DEVICE IS IN ") && upper.contains(" MODE")
 }
 
+/// NVMe 128-bit counter: None when it overflows u64.
+fn nvme_counter(v: &Value) -> Option<u64> {
+    match v {
+        Value::Number(n) => {
+            if let Some(u) = n.as_u64() {
+                Some(u)
+            } else if n.is_f64() && n.as_f64().is_some_and(|f| f >= 18446744073709551616.0) {
+                None
+            } else {
+                Some(json_u64(v))
+            }
+        }
+        Value::String(s) => match s.trim().parse::<u64>() {
+            Ok(u) => Some(u),
+            Err(e) if e.kind() == &std::num::IntErrorKind::PosOverflow => None,
+            Err(_) => Some(0),
+        },
+        _ => Some(0),
+    }
+}
+
 fn json_u64(v: &Value) -> u64 {
     match v {
         Value::Number(n) => n
@@ -392,7 +413,38 @@ fn parse_smartctl(output: &str, dtype: &str) -> Option<SmartData> {
             ("media_errors", "MediaErrors"),
             ("num_err_log_entries", "NumErrLogEntries"),
         ] {
-            add(name, log.get(json_key).map(json_u64).unwrap_or(0));
+            // 128-bit counters past u64 are reported invalid, not as
+            // a made-up saturated number, like Go.
+            let (raw_value, raw_string) =
+                match log.get(json_key).map(nvme_counter).unwrap_or(Some(0)) {
+                    Some(value) => (value, String::new()),
+                    None => (0, "invalid (out of range)".to_string()),
+                };
+            attrs.push(SmartAttribute {
+                id: 0,
+                name: name.to_string(),
+                value: 0,
+                worst: 0,
+                threshold: 0,
+                raw_value,
+                raw_string,
+                when_failed: String::new(),
+            });
+        }
+        for (json_key, name) in [
+            ("warning_temp_time", "WarningTempTime"),
+            ("critical_comp_time", "CriticalCompTime"),
+        ] {
+            attrs.push(SmartAttribute {
+                id: 0,
+                name: name.to_string(),
+                value: 0,
+                worst: 0,
+                threshold: 0,
+                raw_value: log.get(json_key).map(json_u64).unwrap_or(0),
+                raw_string: String::new(),
+                when_failed: String::new(),
+            });
         }
         data.attributes = attrs;
         return Some(data);
@@ -1265,5 +1317,14 @@ mod tests {
         );
         assert!(is_standby("Device is in STANDBY mode", Some(2)));
         assert!(!is_standby("Device is in STANDBY mode", Some(0)));
+    }
+    #[test]
+    fn nvme_counter_overflow() {
+        let ok: Value = serde_json::json!(12345);
+        assert_eq!(nvme_counter(&ok), Some(12345));
+        let big: Value = serde_json::from_str("340282366920938463463374607431768211455").unwrap();
+        assert_eq!(nvme_counter(&big), None);
+        let big_str = Value::String("340282366920938463463374607431768211455".into());
+        assert_eq!(nvme_counter(&big_str), None);
     }
 }

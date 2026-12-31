@@ -908,13 +908,35 @@ impl DiskCollector {
             if ms_elapsed < 100 || (first_sample && ms_elapsed < cache_time_ms as u64 / 2) {
                 continue;
             }
-            let read_delta = d.read_bytes.saturating_sub(prev.read_bytes);
-            let write_delta = d.write_bytes.saturating_sub(prev.write_bytes);
+            // Counter reset (device re-added): Go's unsigned delta
+            // trips the sanity check and the prior rate is retained
+            // for one sample instead of reporting 0.
+            if d.read_bytes < prev.read_bytes || d.write_bytes < prev.write_bytes {
+                self.baseline.insert(name.clone(), snap);
+                if let Some(stats) = self.fs_stats.get(&name) {
+                    if stats.root {
+                        result.disk_io = [stats.fs.disk_read_bytes, stats.fs.disk_write_bytes];
+                        result.disk_io_total = [stats.fs.total_read, stats.fs.total_write];
+                        result.disk_io_stats = stats.fs.disk_io_stats;
+                    }
+                }
+                continue;
+            }
+            let read_delta = d.read_bytes - prev.read_bytes;
+            let write_delta = d.write_bytes - prev.write_bytes;
             let read_bps = read_delta.saturating_mul(1000) / ms_elapsed;
             let write_bps = write_delta.saturating_mul(1000) / ms_elapsed;
             let read_mb = bytes_to_megabytes(read_bps as f64);
             let write_mb = bytes_to_megabytes(write_bps as f64);
             if read_mb > 50_000.0 || write_mb > 50_000.0 {
+                self.baseline.insert(name.clone(), snap);
+                if let Some(stats) = self.fs_stats.get(&name) {
+                    if stats.root {
+                        result.disk_io = [stats.fs.disk_read_bytes, stats.fs.disk_write_bytes];
+                        result.disk_io_total = [stats.fs.total_read, stats.fs.total_write];
+                        result.disk_io_stats = stats.fs.disk_io_stats;
+                    }
+                }
                 continue;
             }
             let delta_read_time = io_time_delta(d.read_time, prev.read_time);

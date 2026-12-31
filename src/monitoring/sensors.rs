@@ -62,6 +62,19 @@ fn is_gpu_chip(chip: &str) -> bool {
     )
 }
 
+fn read_trim_lossy(path: &Path) -> String {
+    fs::read(path)
+        .map(|bytes| {
+            String::from_utf8_lossy(&bytes)
+                .chars()
+                .filter(|c| *c != '\u{fffd}')
+                .collect::<String>()
+                .trim()
+                .to_string()
+        })
+        .unwrap_or_default()
+}
+
 fn read_trim(path: &Path) -> String {
     fs::read_to_string(path)
         .map(|s| s.trim().to_string())
@@ -302,9 +315,11 @@ fn collect_batteries() -> (BTreeMap<String, u8>, [u8; 2]) {
             continue;
         };
         let cap = cap.clamp(0, 100) as u8;
-        let mut name = read_trim(&path.join("model_name"));
+        // Firmware names may contain invalid UTF-8/control bytes;
+        // Go strips invalid UTF-8 instead of dropping the name.
+        let mut name = read_trim_lossy(&path.join("model_name"));
         if name.is_empty() {
-            name = read_trim(&path.join("model"));
+            name = read_trim_lossy(&path.join("model"));
         }
         if name.is_empty() {
             name = path
