@@ -489,14 +489,22 @@ impl DockerManager {
                 {
                 let uid = unsafe { libc::getuid() };
                 let podman = format!("/run/user/{uid}/podman/podman.sock");
-                let docker_desktop = std::env::var("HOME")
-                    .map(|home| format!("{home}/.docker/run/docker.sock"))
-                    .unwrap_or_default();
-                if cfg!(target_os = "macos")
-                    && !docker_desktop.is_empty()
-                    && std::path::Path::new(&docker_desktop).exists()
-                {
-                    format!("unix://{docker_desktop}")
+                let home = std::env::var("HOME").unwrap_or_default();
+                // Docker Desktop and OrbStack keep their sockets in
+                // the user's home on macOS.
+                let mac_sockets = [
+                    format!("{home}/.docker/run/docker.sock"),
+                    format!("{home}/.orbstack/run/docker.sock"),
+                ];
+                let mac_socket = if cfg!(target_os = "macos") && !home.is_empty() {
+                    mac_sockets
+                        .iter()
+                        .find(|p| std::path::Path::new(p).exists())
+                } else {
+                    None
+                };
+                if let Some(socket) = mac_socket {
+                    format!("unix://{socket}")
                 } else if std::path::Path::new("/var/run/docker.sock").exists() {
                     format!("unix:///var/run/docker.sock")
                 } else if std::path::Path::new(&podman).exists() {
