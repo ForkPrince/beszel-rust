@@ -3,11 +3,12 @@
 #
 #   curl -fsSL https://raw.githubusercontent.com/ForkPrince/beszel-rust/main/scripts/install.sh | sh -s -- -k "ssh-ed25519 AAAA... hub"
 #
-# Downloads the beszel-agent-linux-<arch> binary from the GitHub release
-# (the rolling "latest" development build by default), verifies its
-# SHA-256 against the release checksums file or the GitHub API asset
-# digest, and installs it as a systemd (or OpenRC) service running as
-# the dedicated "beszel" user, mirroring the upstream Go agent layout:
+# Downloads the beszel-agent-<platform>-<arch> binary from the GitHub
+# release (the rolling "latest" development build by default), verifies
+# its SHA-256 against the release checksums file or the GitHub API asset
+# digest, and installs it as a systemd/OpenRC service on Linux (running
+# as the dedicated "beszel" user) or a launchd daemon on macOS,
+# mirroring the upstream Go agent layout:
 #   /opt/beszel-agent/beszel-agent   binary
 #   /opt/beszel-agent/env            KEY/TOKEN/HUB_URL/PORT (mode 640)
 #   /var/lib/beszel-agent            data directory (fingerprint, state)
@@ -31,6 +32,8 @@ ENV_FILE="$AGENT_DIR/env"
 DATA_DIR="$ROOT/var/lib/beszel-agent"
 SYSTEMD_DIR="$ROOT/etc/systemd/system"
 OPENRC_FILE="$ROOT/etc/init.d/beszel-agent"
+LAUNCHD_DIR="$ROOT/Library/LaunchDaemons"
+LAUNCHD_LABEL="com.beszel.agent"
 AGENT_USER="beszel"
 
 KEY=""
@@ -92,25 +95,38 @@ ensure_trailing_slash() {
 
 # --- platform detection ---------------------------------------------------
 
-detect_arch() {
-  case "$(uname -m)" in
-  x86_64) echo "amd64" ;;
-  aarch64 | arm64) echo "arm64" ;;
-  armv7l | armv7*) echo "arm" ;;
-  riscv64) echo "riscv64" ;;
-  *) fail "Unsupported architecture: $(uname -m). Published builds: amd64, arm64, arm (armv7), riscv64." ;;
+# BESZEL_AGENT_OS / BESZEL_AGENT_ARCH override uname for testing.
+detect_os() {
+  case "${BESZEL_AGENT_OS:-$(uname -s)}" in
+  Linux) echo "linux" ;;
+  Darwin) echo "darwin" ;;
+  *) fail "Unsupported platform: ${BESZEL_AGENT_OS:-$(uname -s)}. Published builds: Linux and macOS (darwin). For other platforms use the upstream Go agent installer: https://get.beszel.dev" ;;
   esac
 }
 
+detect_arch() {
+  case "${BESZEL_AGENT_ARCH:-$(uname -m)}" in
+  x86_64) echo "amd64" ;;
+  aarch64 | arm64) echo "arm64" ;;
+  armv7l | armv7*)
+    [ "$(detect_os)" = "linux" ] || fail "Unsupported architecture for macOS: ${BESZEL_AGENT_ARCH:-$(uname -m)}. Published builds: amd64, arm64."
+    echo "arm" ;;
+  riscv64)
+    [ "$(detect_os)" = "linux" ] || fail "Unsupported architecture for macOS: ${BESZEL_AGENT_ARCH:-$(uname -m)}. Published builds: amd64, arm64."
+    echo "riscv64" ;;
+  *) fail "Unsupported architecture: ${BESZEL_AGENT_ARCH:-$(uname -m)}. Published builds: amd64, arm64, arm (armv7, Linux), riscv64 (Linux)." ;;
+  esac
+}
 
 validate_platform() {
-  [ "$(uname -s)" = "Linux" ] ||
-    fail "Only Linux builds are published for the Rust agent (detected: $(uname -s)). For other platforms use the upstream Go agent installer: https://get.beszel.dev"
+  detect_os >/dev/null
   detect_arch >/dev/null
 }
 
 init_system() {
-  if [ -d "$ROOT/run/systemd/system" ] || { [ -z "$ROOT" ] && [ -d /run/systemd/system ]; }; then
+  if [ "$(detect_os)" = "darwin" ]; then
+    echo launchd
+  elif [ -d "$ROOT/run/systemd/system" ] || { [ -z "$ROOT" ] && [ -d /run/systemd/system ]; }; then
     echo systemd
   elif command -v rc-service >/dev/null 2>&1 || [ -f "$OPENRC_FILE" ]; then
     echo openrc
@@ -196,10 +212,11 @@ expected_checksum() {
 }
 
 download_agent() {
+  os=$(detect_os)
   arch=$(detect_arch)
-  file_name="beszel-agent-linux-$arch"
+  file_name="beszel-agent-$os-$arch"
   url="$GITHUB_URL/$REPO/releases/download/$VERSION/$file_name"
-  echo "Downloading beszel-agent ($VERSION, linux/$arch)..."
+  echo "Downloading beszel-agent ($VERSION, $os/$arch)..."
   curl -fL# --retry 3 --retry-delay 2 --connect-timeout 10 \
     "$url" -o "$TEMP_DIR/$file_name" ||
     fail "Failed to download $url. Try --mirror if GitHub is unreachable."
@@ -236,9 +253,14 @@ write_env_file() {
       grep -vE '^(PORT|KEY|TOKEN|HUB_URL)=' "$ENV_FILE" || true
     fi
   } >"$env_temp"
-  chmod 640 "$env_temp"
-  if [ -z "$ROOT" ] && id -u "$AGENT_USER" >/dev/null 2>&1; then
-    chown "root:$AGENT_USER" "$env_temp"
+  if [ "$(detect_os)" = "darwin" ]; then
+    # The launchd daemon runs as root; keep the key root-only.
+    chmod 600 "$env_temp"
+  else
+    chmod 640 "$env_temp"
+    if [ -z "$ROOT" ] && id -u "$AGENT_USER" >/dev/null 2>&1; then
+      chown "root:$AGENT_USER" "$env_temp"
+    fi
   fi
   mv -f "$env_temp" "$ENV_FILE"
 }
@@ -327,6 +349,45 @@ EOF
   chmod +x "$OPENRC_FILE"
 }
 
+install_launchd_service() {
+  mkdir -p "$LAUNCHD_DIR" "$ROOT/var/log"
+  cat >"$LAUNCHD_DIR/$LAUNCHD_LABEL.plist" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>$LAUNCHD_LABEL</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>/bin/sh</string>
+        <string>-c</string>
+        <string>set -a; . $ENV_FILE; set +a; exec $BIN_PATH</string>
+    </array>
+    <key>EnvironmentVariables</key>
+    <dict>
+        <key>DATA_DIR</key>
+        <string>$DATA_DIR</string>
+    </dict>
+    <key>RunAtLoad</key>
+    <true/>
+    <key>KeepAlive</key>
+    <dict>
+        <key>SuccessfulExit</key>
+        <false/>
+    </dict>
+    <key>ThrottleInterval</key>
+    <integer>5</integer>
+    <key>StandardOutPath</key>
+    <string>$ROOT/var/log/beszel-agent.log</string>
+    <key>StandardErrorPath</key>
+    <string>$ROOT/var/log/beszel-agent.err</string>
+</dict>
+</plist>
+EOF
+  chmod 644 "$LAUNCHD_DIR/$LAUNCHD_LABEL.plist"
+}
+
 prompt_auto_update() {
   printf "Enable daily automatic updates? [y/N] "
   read -r answer || answer=""
@@ -349,7 +410,37 @@ setup_auto_update() {
     return 0
   fi
   echo "Setting up daily automatic updates..."
-  if [ "$init" = "systemd" ]; then
+  if [ "$init" = "launchd" ]; then
+    mkdir -p "$LAUNCHD_DIR"
+    cat >"$LAUNCHD_DIR/$LAUNCHD_LABEL.update.plist" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>$LAUNCHD_LABEL.update</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>$BIN_PATH</string>
+        <string>update</string>
+    </array>
+    <key>StartCalendarInterval</key>
+    <dict>
+        <key>Hour</key>
+        <integer>4</integer>
+        <key>Minute</key>
+        <integer>0</integer>
+    </dict>
+</dict>
+</plist>
+EOF
+    chmod 644 "$LAUNCHD_DIR/$LAUNCHD_LABEL.update.plist"
+    if [ -z "$ROOT" ]; then
+      launchctl bootout "system/$LAUNCHD_LABEL.update" 2>/dev/null || true
+      launchctl bootstrap system "$LAUNCHD_DIR/$LAUNCHD_LABEL.update.plist" 2>/dev/null ||
+        warn "Could not enable the update daemon."
+    fi
+  elif [ "$init" = "systemd" ]; then
     cat >"$SYSTEMD_DIR/beszel-agent-update.service" <<EOF
 [Unit]
 Description=Update beszel-agent (Rust) if needed
@@ -392,7 +483,15 @@ EOF
 
 uninstall() {
   init=$(init_system)
-  if [ "$init" = "systemd" ]; then
+  if [ "$init" = "launchd" ]; then
+    if [ -z "$ROOT" ]; then
+      launchctl bootout "system/$LAUNCHD_LABEL" 2>/dev/null || true
+      launchctl bootout "system/$LAUNCHD_LABEL.update" 2>/dev/null || true
+    fi
+    rm -f "$LAUNCHD_DIR/$LAUNCHD_LABEL.plist" \
+      "$LAUNCHD_DIR/$LAUNCHD_LABEL.update.plist"
+    rm -f "$ROOT/var/log/beszel-agent.log" "$ROOT/var/log/beszel-agent.err"
+  elif [ "$init" = "systemd" ]; then
     if [ -z "$ROOT" ]; then
       systemctl stop beszel-agent.service 2>/dev/null || true
       systemctl disable beszel-agent.service >/dev/null 2>&1 || true
@@ -419,7 +518,7 @@ uninstall() {
     rm -rf "$DATA_DIR"
   fi
 
-  if [ -z "$ROOT" ] && id -u "$AGENT_USER" >/dev/null 2>&1; then
+  if [ -z "$ROOT" ] && [ "$(detect_os)" = "linux" ] && id -u "$AGENT_USER" >/dev/null 2>&1; then
     userdel "$AGENT_USER" 2>/dev/null || deluser "$AGENT_USER" 2>/dev/null ||
       warn "Could not remove the $AGENT_USER user."
   fi
@@ -554,7 +653,7 @@ fi
 KEY=$(printf '%s' "$KEY" | tr -d '\n')
 
 INSTALL_STEP="configuring the service user"
-if [ -z "$ROOT" ]; then
+if [ -z "$ROOT" ] && [ "$(detect_os)" = "linux" ]; then
   if ! id -u "$AGENT_USER" >/dev/null 2>&1; then
     echo "Creating the dedicated $AGENT_USER user..."
     if command -v useradd >/dev/null 2>&1; then
@@ -576,7 +675,7 @@ fi
 
 INSTALL_STEP="creating installation directories"
 mkdir -p "$AGENT_DIR" "$DATA_DIR"
-if [ -z "$ROOT" ]; then
+if [ -z "$ROOT" ] && [ "$(detect_os)" = "linux" ]; then
   chown "$AGENT_USER:$AGENT_USER" "$AGENT_DIR" "$DATA_DIR" || true
 fi
 chmod 755 "$AGENT_DIR"
@@ -592,12 +691,12 @@ init=$(init_system)
 staged=$(mktemp "$BIN_PATH.XXXXXX")
 cp "$DOWNLOADED" "$staged"
 chmod 755 "$staged"
-if [ -z "$ROOT" ]; then
+if [ -z "$ROOT" ] && [ "$(detect_os)" = "linux" ]; then
   chown "$AGENT_USER:$AGENT_USER" "$staged" || true
 fi
 
 # Smoke-check the staged binary before replacing a working install.
-if [ -z "$ROOT" ] || [ "$(detect_arch)" = "amd64" ]; then
+if [ -z "$ROOT" ] || { [ "$(detect_os)" = "linux" ] && [ "$(uname -s)" = "Linux" ] && [ "$(detect_arch)" = "amd64" ]; }; then
   staged_version=$("$staged" --version 2>&1 || true)
   case "$staged_version" in
   beszel-agent\ *) echo "Downloaded $staged_version." ;;
@@ -612,13 +711,15 @@ if [ -f "$BIN_PATH" ]; then
       systemctl stop beszel-agent.service 2>/dev/null || true
     elif [ "$init" = "openrc" ]; then
       rc-service beszel-agent stop 2>/dev/null || true
+    elif [ "$init" = "launchd" ]; then
+      launchctl bootout "system/$LAUNCHD_LABEL" 2>/dev/null || true
     fi
   fi
 fi
 mv -f "$staged" "$BIN_PATH"
 
 # Persistent fingerprint needs a machine-id.
-if [ -z "$ROOT" ] && [ ! -s /etc/machine-id ] && [ -r /proc/sys/kernel/random/uuid ]; then
+if [ -z "$ROOT" ] && [ "$(detect_os)" = "linux" ] && [ ! -s /etc/machine-id ] && [ -r /proc/sys/kernel/random/uuid ]; then
   tr -d '-' </proc/sys/kernel/random/uuid >/etc/machine-id || true
 fi
 
@@ -627,6 +728,7 @@ write_env_file
 case "$init" in
 systemd) install_systemd_service ;;
 openrc) install_openrc_service ;;
+launchd) install_launchd_service ;;
 none)
   warn "No systemd or OpenRC detected; binary and env file installed, but no service was created."
   warn "Run it manually with: set -a; . $ENV_FILE; set +a; $BIN_PATH"
@@ -648,6 +750,14 @@ if [ -z "$ROOT" ]; then
     rc-update add beszel-agent default >/dev/null 2>&1 || true
     rc-service beszel-agent restart ||
       fail "Could not start the agent; check /var/log/beszel-agent.err"
+  elif [ "$init" = "launchd" ]; then
+    launchctl bootout "system/$LAUNCHD_LABEL" 2>/dev/null || true
+    launchctl bootstrap system "$LAUNCHD_DIR/$LAUNCHD_LABEL.plist" ||
+      fail "Could not start the agent; check /var/log/beszel-agent.err"
+    launchctl kickstart -k "system/$LAUNCHD_LABEL" 2>/dev/null || true
+    sleep 1
+    launchctl print "system/$LAUNCHD_LABEL" >/dev/null 2>&1 ||
+      fail "The agent daemon is not loaded; check /var/log/beszel-agent.err"
   fi
 fi
 

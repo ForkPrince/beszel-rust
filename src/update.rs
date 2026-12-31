@@ -169,15 +169,27 @@ fn restart_service() {
     #[cfg(target_os = "macos")]
     {
         let label = "com.beszel.agent";
-        let domain = format!("gui/{}", unsafe { libc::getuid() });
-        let target = format!("{domain}/{label}");
-        let loaded = std::process::Command::new("launchctl")
-            .args(["print", &target])
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status()
-            .map(|s| s.success())
-            .unwrap_or(false);
+        // install.sh registers a LaunchDaemon (system domain); a
+        // per-user LaunchAgent would be in the gui domain.
+        let domains = [
+            "system".to_string(),
+            format!("gui/{}", unsafe { libc::getuid() }),
+        ];
+        let mut target = String::new();
+        let mut loaded = false;
+        for domain in &domains {
+            target = format!("{domain}/{label}");
+            loaded = std::process::Command::new("launchctl")
+                .args(["print", &target])
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false);
+            if loaded {
+                break;
+            }
+        }
         if loaded {
             println!("Restarting {label} via launchd…");
             let ok = std::process::Command::new("launchctl")

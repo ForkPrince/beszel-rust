@@ -10,7 +10,7 @@ This repo contains a Rust rewrite of the Beszel agent. The hub and the original 
 
 ## Install
 
-Static Linux builds for amd64, arm64, armv7 and riscv64 are published on the rolling `latest` release, for both glibc and musl.
+Static Linux builds for amd64, arm64, armv7 and riscv64 (glibc and musl) and macOS builds for amd64 and arm64 are published on the rolling `latest` release. The install script sets up a systemd/OpenRC service on Linux and a launchd daemon on macOS.
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/ForkPrince/beszel-rust/main/scripts/install.sh | sudo sh -s -- -k "ssh-ed25519 AAAA... hub"
