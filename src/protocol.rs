@@ -262,6 +262,11 @@ pub async fn start_ssh_server_with_state(
         return Err("SSH disabled".to_string());
     }
 
+    #[cfg(not(unix))]
+    if options.network == "unix" {
+        return Err("unix socket listening is not supported on this platform".to_string());
+    }
+
     log::info!(
         "Starting SSH server addr={} network={}",
         options.addr,

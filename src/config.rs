@@ -254,7 +254,7 @@ pub fn get_network(addr: &str) -> String {
             return network;
         }
     }
-    if addr.starts_with('/') && cfg!(unix) {
+    if addr.starts_with('/') {
         "unix".to_string()
     } else {
         "tcp".to_string()
@@ -408,10 +408,14 @@ mod tests {
     #[test]
     fn address_defaults_and_prefixing() {
         std::env::remove_var("LISTEN");
+        std::env::remove_var("BESZEL_AGENT_LISTEN");
         std::env::remove_var("PORT");
+        std::env::remove_var("BESZEL_AGENT_PORT");
         std::env::remove_var("NETWORK");
+        std::env::remove_var("BESZEL_AGENT_NETWORK");
         assert_eq!(get_address(""), ":45876");
         assert_eq!(get_address("1234"), ":1234");
         assert_eq!(get_address("/tmp/agent.sock"), "/tmp/agent.sock");
+        assert_eq!(get_network("/tmp/agent.sock"), "unix");
     }
 }
