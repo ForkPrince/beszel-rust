@@ -8,6 +8,7 @@ pub mod memory;
 pub mod monitors;
 pub mod network;
 pub mod packages;
+pub mod proxmox;
 pub mod sensors;
 pub mod smart;
 pub mod storage;

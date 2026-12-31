@@ -10,6 +10,7 @@ use crate::monitoring::memory::MemoryCollector;
 use crate::monitoring::monitors::{sync_response_value, MonitorManager};
 use crate::monitoring::network::NetworkCollector;
 use crate::monitoring::packages::PackageUpdatesManager;
+use crate::monitoring::proxmox::{proxmox_guest_counts, proxmox_user_error, ProxmoxManager};
 use crate::monitoring::sensors::SensorCollector;
 use crate::monitoring::smart::SmartManager;
 use crate::monitoring::storage::{btrfs_mount_id, StoragePoolManager};
@@ -18,9 +19,9 @@ use crate::monitoring::{system, NameFilter};
 use crate::wire::{
     CombinedData, DataRequestOptions, Details, FsStats, Info, MonitorResult, MonitorSyncRequest,
     PackageUpdates, ResponsePayload, Stats, ACTION_CHECK_FINGERPRINT, ACTION_GET_CONTAINER_INFO,
-    ACTION_GET_CONTAINER_LOGS, ACTION_GET_DATA, ACTION_GET_PACKAGE_UPDATES, ACTION_GET_SMART_DATA,
-    ACTION_GET_SYSTEMD_INFO, ACTION_GET_SYSTEMD_LOGS, ACTION_GET_ZFS_DATA,
-    ACTION_SYNC_NETWORK_MONITORS, CACHE_TIME_DEFAULT,
+    ACTION_GET_CONTAINER_LOGS, ACTION_GET_DATA, ACTION_GET_PACKAGE_UPDATES,
+    ACTION_GET_PROXMOX_GUEST_DETAILS, ACTION_GET_SMART_DATA, ACTION_GET_SYSTEMD_INFO,
+    ACTION_GET_SYSTEMD_LOGS, ACTION_GET_ZFS_DATA, ACTION_SYNC_NETWORK_MONITORS, CACHE_TIME_DEFAULT,
 };
 use crate::VERSION;
 use ciborium::Value;
@@ -69,6 +70,7 @@ pub struct Agent {
     pub fingerprint: String,
     pub hostname: String,
     pub monitor_manager: Arc<MonitorManager>,
+    proxmox: Option<Arc<ProxmoxManager>>,
     /// SSH listen address, used to report the port during universal-token setup.
     pub server_addr: std::sync::Mutex<String>,
     inner: Arc<Mutex<AgentInner>>,
@@ -88,6 +90,7 @@ impl Agent {
         let mem_calc = get_env("MEM_CALC").unwrap_or_default();
 
         let docker = DockerManager::new();
+        let proxmox = ProxmoxManager::from_env();
         let mut details = system::collect_details(force_use_cgroup);
         let hostname = details.hostname.clone();
 
@@ -211,6 +214,7 @@ impl Agent {
             fingerprint,
             hostname,
             monitor_manager: Arc::new(MonitorManager::new()),
+            proxmox,
             server_addr: std::sync::Mutex::new(String::new()),
             inner,
             last_hub_request_ns: AtomicI64::new(0),
@@ -346,6 +350,19 @@ impl Agent {
                 };
                 Ok(ResponsePayload::Generic(updates.to_value()))
             }
+            ACTION_GET_PROXMOX_GUEST_DETAILS => {
+                let Some(manager) = &self.proxmox else {
+                    return Err("unsupported operation".to_string());
+                };
+                let vmid = crate::wire::get_u64(data, 0).unwrap_or(0) as u32;
+                if vmid == 0 {
+                    return Err("vmid is required".to_string());
+                }
+                match manager.guest_details(vmid).await {
+                    Ok(details) => Ok(ResponsePayload::Generic(details.to_value())),
+                    Err(err) => Err(proxmox_user_error(&err)),
+                }
+            }
             other => Err(format!("unknown action: {other}")),
         }
     }
@@ -468,6 +485,20 @@ impl Agent {
         data.info.wifi = inner.info.wifi.clone();
 
         data.containers = inner.docker.collect(cache_time_ms).await;
+
+        data.info.proxmox = None;
+        data.info.proxmox_configured = false;
+        if let Some(manager) = &self.proxmox {
+            data.info.proxmox_configured = true;
+            match manager.get_guests(cache_time_ms).await {
+                Ok(guests) => {
+                    log::debug!("Proxmox guests={}", guests.len());
+                    data.info.proxmox = Some(proxmox_guest_counts(&guests));
+                    data.proxmox = guests;
+                }
+                Err(err) => log::debug!("Proxmox err={err}"),
+            }
+        }
 
         let monitor_results: HashMap<String, MonitorResult> =
             self.monitor_manager.get_results(cache_time_ms).await;

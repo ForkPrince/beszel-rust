@@ -15,6 +15,37 @@ pub fn env_bool(key: &str) -> bool {
     get_env(key).map(|v| v == "true").unwrap_or(false)
 }
 
+#[derive(Clone, Debug)]
+pub struct ProxmoxConfig {
+    pub token: String,
+    pub url: String,
+    pub node: String,
+    pub insecure_tls: bool,
+}
+
+pub fn proxmox_config() -> Option<ProxmoxConfig> {
+    proxmox_config_from(get_env)
+}
+
+fn proxmox_config_from(get: impl Fn(&str) -> Option<String>) -> Option<ProxmoxConfig> {
+    let token = get("PROXMOX_TOKEN")?;
+    if token.trim().is_empty() {
+        return None;
+    }
+    let insecure_tls = match get("PROXMOX_INSECURE_TLS") {
+        Some(value) => !value.trim().eq_ignore_ascii_case("false"),
+        None => true,
+    };
+    Some(ProxmoxConfig {
+        token,
+        url: get("PROXMOX_URL").unwrap_or_default(),
+        node: get("PROXMOX_NODE")
+            .map(|value| value.trim().to_string())
+            .unwrap_or_default(),
+        insecure_tls,
+    })
+}
+
 /// Parse a Go-style duration string such as "30m", "1h", "2h30m", "500ms".
 /// Returns `None` on invalid input.
 pub fn parse_duration(input: &str) -> Option<Duration> {
@@ -290,6 +321,42 @@ mod tests {
         std::env::set_var("HUB_HEADERS", "broken");
         assert!(get_hub_headers().is_err());
         std::env::remove_var("HUB_HEADERS");
+    }
+
+    #[test]
+    fn proxmox_config_parsing() {
+        let none = proxmox_config_from(|_| None);
+        assert!(none.is_none());
+        let blank = proxmox_config_from(|key| match key {
+            "PROXMOX_TOKEN" => Some("  ".to_string()),
+            _ => None,
+        });
+        assert!(blank.is_none());
+        let config = proxmox_config_from(|key| match key {
+            "PROXMOX_TOKEN" => Some("root@pam!beszel=secret".to_string()),
+            "PROXMOX_NODE" => Some(" pve2 ".to_string()),
+            _ => None,
+        })
+        .unwrap();
+        assert_eq!(config.url, "");
+        assert_eq!(config.node, "pve2");
+        assert!(config.insecure_tls);
+        let config = proxmox_config_from(|key| match key {
+            "PROXMOX_TOKEN" => Some("root@pam!beszel=secret".to_string()),
+            "PROXMOX_URL" => Some("https://pve.lan:8006".to_string()),
+            "PROXMOX_INSECURE_TLS" => Some(" FALSE ".to_string()),
+            _ => None,
+        })
+        .unwrap();
+        assert_eq!(config.url, "https://pve.lan:8006");
+        assert!(!config.insecure_tls);
+        let config = proxmox_config_from(|key| match key {
+            "PROXMOX_TOKEN" => Some("root@pam!beszel=secret".to_string()),
+            "PROXMOX_INSECURE_TLS" => Some("0".to_string()),
+            _ => None,
+        })
+        .unwrap();
+        assert!(config.insecure_tls);
     }
 
     #[test]

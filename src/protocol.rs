@@ -10,8 +10,8 @@ use crate::config::{get_env, get_hub_headers, get_token};
 use crate::health;
 use crate::wire::{
     self, AgentResponse, FingerprintRequest, FingerprintResponse, HubRequest, ResponsePayload,
-    ACTION_CHECK_FINGERPRINT, ACTION_GET_DATA, CACHE_TIME_DEFAULT, CONNECTION_TYPE_SSH,
-    CONNECTION_TYPE_WEBSOCKET,
+    ACTION_CHECK_FINGERPRINT, ACTION_GET_DATA, ACTION_GET_PROXMOX_GUEST_DETAILS,
+    CACHE_TIME_DEFAULT, CONNECTION_TYPE_SSH, CONNECTION_TYPE_WEBSOCKET,
 };
 use crate::{MIN_VERSION_AGENT_RESPONSE, MIN_VERSION_CBOR, VERSION};
 use ciborium::Value;
@@ -983,23 +983,48 @@ where
             }
             send_ws_payload(ws, ResponsePayload::Fingerprint(response), request.id).await
         }
-        action => {
-            if !*verified {
-                return Err("hub not verified".to_string());
-            }
-            match agent
-                .handle_request(action, &request.data, CONNECTION_TYPE_WEBSOCKET)
-                .await
-            {
-                Ok(payload) => send_ws_payload(ws, payload, request.id).await,
-                Err(err) => {
-                    if let Some(id) = request.id {
-                        let bytes = AgentResponse::from_error(err.clone(), Some(id)).encode()?;
-                        let _ = ws.send(Message::Binary(bytes.into())).await;
-                    }
-                    Err(err)
+        ACTION_GET_PROXMOX_GUEST_DETAILS => {
+            dispatch_ws_action(
+                agent,
+                ws,
+                request.action,
+                &request.data,
+                request.id,
+                *verified,
+            )
+            .await
+        }
+        action => dispatch_ws_action(agent, ws, action, &request.data, request.id, *verified).await,
+    }
+}
+
+async fn dispatch_ws_action<S>(
+    agent: &Arc<Agent>,
+    ws: &mut tokio_tungstenite::WebSocketStream<S>,
+    action: u8,
+    data: &Value,
+    id: Option<u32>,
+    verified: bool,
+) -> Result<(), String>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    if !verified {
+        return Err("hub not verified".to_string());
+    }
+    match agent
+        .handle_request(action, data, CONNECTION_TYPE_WEBSOCKET)
+        .await
+    {
+        Ok(payload) => send_ws_payload(ws, payload, id).await,
+        Err(err) => {
+            if let Some(id) = id {
+                let response = AgentResponse::from_error(err.clone(), Some(id));
+                if let Ok(bytes) = response.encode() {
+                    let _ = ws.send(Message::Binary(bytes.into())).await;
                 }
             }
+            Err(err)
         }
     }
 }

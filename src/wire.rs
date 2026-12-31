@@ -16,6 +16,7 @@ pub const ACTION_GET_ZFS_DATA: u8 = 6;
 pub const ACTION_SYNC_NETWORK_MONITORS: u8 = 7;
 pub const ACTION_GET_PACKAGE_UPDATES: u8 = 8;
 pub const ACTION_GET_SYSTEMD_LOGS: u8 = 9;
+pub const ACTION_GET_PROXMOX_GUEST_DETAILS: u8 = 10;
 
 pub const CONNECTION_TYPE_NONE: u8 = 0;
 pub const CONNECTION_TYPE_SSH: u8 = 1;
@@ -659,6 +660,8 @@ pub struct Info {
     pub wifi: BTreeMap<String, WiFi>,
     pub systemd_logs: bool,
     pub inodes_pct: f64,
+    pub proxmox: Option<Vec<u16>>,
+    pub proxmox_configured: bool,
 }
 
 impl Info {
@@ -736,6 +739,14 @@ impl Info {
             p.push((27, boolv(true)));
         }
         push_float(&mut p, 31, self.inodes_pct);
+        if let Some(proxmox) = &self.proxmox {
+            if !proxmox.is_empty() {
+                p.push((28, arr(proxmox.iter().map(|v| uint(*v as u64)).collect())));
+            }
+        }
+        if self.proxmox_configured {
+            p.push((29, boolv(true)));
+        }
         map(p)
     }
 }
@@ -1072,6 +1083,88 @@ impl PackageUpdates {
 }
 
 #[derive(Clone, Debug, Default)]
+pub struct ProxmoxGuest {
+    pub vmid: u32,
+    pub name: String,
+    pub guest_type: String,
+    pub status: String,
+    pub cpu: f64,
+    pub max_cpu: f64,
+    pub mem: u64,
+    pub max_mem: u64,
+    pub disk: u64,
+    pub max_disk: u64,
+    pub net_io: [u64; 2],
+    pub disk_io: [u64; 2],
+    pub uptime: u64,
+    pub tags: String,
+    pub ha_state: String,
+}
+
+impl ProxmoxGuest {
+    pub fn running(&self) -> bool {
+        self.status == "running"
+    }
+
+    pub fn to_value(&self) -> Value {
+        let mut p: Vec<(i64, Value)> = vec![
+            (0, uint(self.vmid as u64)),
+            (1, text(&self.name)),
+            (2, text(&self.guest_type)),
+            (3, text(&self.status)),
+        ];
+        push_float(&mut p, 4, self.cpu);
+        push_float(&mut p, 5, self.max_cpu);
+        push_uint(&mut p, 6, self.mem);
+        push_uint(&mut p, 7, self.max_mem);
+        push_uint(&mut p, 8, self.disk);
+        push_uint(&mut p, 9, self.max_disk);
+        if self.net_io != [0, 0] {
+            p.push((10, arr(self.net_io.iter().map(|v| uint(*v)).collect())));
+        }
+        if self.disk_io != [0, 0] {
+            p.push((11, arr(self.disk_io.iter().map(|v| uint(*v)).collect())));
+        }
+        push_uint(&mut p, 12, self.uptime);
+        push_text(&mut p, 13, &self.tags);
+        push_text(&mut p, 14, &self.ha_state);
+        map(p)
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct ProxmoxGuestDetails {
+    pub guest_type: String,
+    pub status: Option<Vec<u8>>,
+    pub config: Option<Vec<u8>>,
+    pub config_error: String,
+}
+
+impl ProxmoxGuestDetails {
+    pub fn to_value(&self) -> Value {
+        let mut p: Vec<(i64, Value)> = vec![
+            (0, text(&self.guest_type)),
+            (
+                1,
+                match &self.status {
+                    Some(status) => bytes(status),
+                    None => Value::Null,
+                },
+            ),
+            (
+                2,
+                match &self.config {
+                    Some(config) => bytes(config),
+                    None => Value::Null,
+                },
+            ),
+        ];
+        push_text(&mut p, 3, &self.config_error);
+        map(p)
+    }
+}
+
+#[derive(Clone, Debug, Default)]
 pub struct CombinedData {
     pub stats: Stats,
     pub info: Info,
@@ -1080,6 +1173,7 @@ pub struct CombinedData {
     pub details: Option<Details>,
     pub systemd_services_updated: bool,
     pub monitors: BTreeMap<String, MonitorResult>,
+    pub proxmox: Vec<ProxmoxGuest>,
 }
 
 impl CombinedData {
@@ -1118,6 +1212,9 @@ impl CombinedData {
                     .collect(),
             ),
         ));
+        if !self.proxmox.is_empty() {
+            p.push((7, arr(self.proxmox.iter().map(|g| g.to_value()).collect())));
+        }
         map(p)
     }
 }
@@ -1372,6 +1469,78 @@ mod tests {
                     .unwrap();
             assert_eq!(plain, spliced, "id {id:?}");
         }
+    }
+
+    #[test]
+    fn proxmox_guest_and_details_encoding() {
+        let guest = ProxmoxGuest {
+            vmid: 100,
+            name: "vm".into(),
+            guest_type: "qemu".into(),
+            status: "running".into(),
+            cpu: 25.0,
+            max_cpu: 4.0,
+            mem: 1024,
+            max_mem: 4096,
+            max_disk: 8192,
+            net_io: [10, 20],
+            uptime: 3600,
+            tags: "a;b".into(),
+            ha_state: "started".into(),
+            ..Default::default()
+        };
+        let value = guest.to_value();
+        assert_eq!(get_u64(&value, 0), Some(100));
+        assert_eq!(get_text(&value, 1).as_deref(), Some("vm"));
+        assert_eq!(get_text(&value, 2).as_deref(), Some("qemu"));
+        assert_eq!(get_text(&value, 3).as_deref(), Some("running"));
+        assert_eq!(get_f64(&value, 4), Some(25.0));
+        assert_eq!(get_f64(&value, 5), Some(4.0));
+        assert_eq!(get_u64(&value, 6), Some(1024));
+        assert_eq!(get_u64(&value, 7), Some(4096));
+        assert!(map_get(&value, 8).is_none());
+        assert_eq!(get_u64(&value, 9), Some(8192));
+        assert!(matches!(map_get(&value, 10), Some(Value::Array(items)) if items.len() == 2));
+        assert!(map_get(&value, 11).is_none());
+        assert_eq!(get_u64(&value, 12), Some(3600));
+        assert_eq!(get_text(&value, 13).as_deref(), Some("a;b"));
+        assert_eq!(get_text(&value, 14).as_deref(), Some("started"));
+
+        let details = ProxmoxGuestDetails {
+            guest_type: "qemu".into(),
+            status: Some(br#"{"status":"running"}"#.to_vec()),
+            config: None,
+            config_error: "denied".into(),
+        };
+        let value = details.to_value();
+        assert_eq!(get_text(&value, 0).as_deref(), Some("qemu"));
+        assert_eq!(
+            map_get(&value, 1),
+            Some(&Value::Bytes(br#"{"status":"running"}"#.to_vec()))
+        );
+        assert_eq!(map_get(&value, 2), Some(&Value::Null));
+        assert_eq!(get_text(&value, 3).as_deref(), Some("denied"));
+
+        let data = CombinedData {
+            info: Info {
+                proxmox: Some(vec![0, 0]),
+                proxmox_configured: true,
+                ..Default::default()
+            },
+            proxmox: vec![guest],
+            ..Default::default()
+        };
+        let value = data.to_value();
+        let info = map_get(&value, 1).unwrap();
+        assert!(matches!(map_get(info, 28), Some(Value::Array(items)) if items.len() == 2));
+        assert_eq!(map_get(info, 29), Some(&Value::Bool(true)));
+        assert!(matches!(map_get(&value, 7), Some(Value::Array(items)) if items.len() == 1));
+
+        let empty = CombinedData::default().to_value();
+        assert!(map_get(&empty, 7).is_none());
+        let info = map_get(&empty, 1).unwrap();
+        assert!(map_get(info, 28).is_none());
+        assert!(map_get(info, 29).is_none());
     }
 
     #[test]
