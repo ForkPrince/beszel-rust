@@ -40,7 +40,9 @@ pub fn read_meminfo() -> Option<MemInfo> {
     let mut info = MemInfo::default();
     let mut found = 0u8;
     for line in content.lines() {
-        let Some((key, rest)) = line.split_once(':') else { continue };
+        let Some((key, rest)) = line.split_once(':') else {
+            continue;
+        };
         let slot = match key {
             "MemTotal" => &mut info.mem_total,
             "MemFree" => &mut info.mem_free,
@@ -111,9 +113,18 @@ fn read_cgroup_memory_metrics(dir: &str, host_total: u64, v2: bool) -> Option<Me
     let (usage_file, limit_file, cache_key, shmem_key) = if v2 {
         ("memory.current", "memory.max", "file", "shmem")
     } else {
-        ("memory.usage_in_bytes", "memory.limit_in_bytes", "total_cache", "total_shmem")
+        (
+            "memory.usage_in_bytes",
+            "memory.limit_in_bytes",
+            "total_cache",
+            "total_shmem",
+        )
     };
-    let usage = fs::read_to_string(format!("{dir}/{usage_file}")).ok()?.trim().parse::<u64>().ok()?;
+    let usage = fs::read_to_string(format!("{dir}/{usage_file}"))
+        .ok()?
+        .trim()
+        .parse::<u64>()
+        .ok()?;
     let raw_limit = fs::read_to_string(format!("{dir}/{limit_file}")).ok()?;
     let raw_limit = raw_limit.trim();
     let mut limit = 0u64;
@@ -190,6 +201,7 @@ pub struct MemoryCollector {
     mem_calc_htop: bool,
     force_cgroup: bool,
     zfs: bool,
+    swap_tracker: SwapTracker,
 }
 
 impl MemoryCollector {
@@ -198,7 +210,12 @@ impl MemoryCollector {
             mem_calc_htop: mem_calc == "htop",
             force_cgroup,
             zfs: zfs_arc_size().is_some(),
+            swap_tracker: SwapTracker::default(),
         }
+    }
+
+    pub fn swap_io(&mut self, cache_time_ms: u16) -> Option<[u64; 2]> {
+        self.swap_tracker.update(cache_time_ms, self.force_cgroup)
     }
 
     pub fn collect(&self) -> Option<MemoryStats> {
@@ -212,8 +229,7 @@ impl MemoryCollector {
         let metrics = if let Some(m) = container_memory_metrics(self.force_cgroup) {
             m
         } else {
-            let (used, cache_buff, _) =
-                calculate_host_memory_usage(&v, self.mem_calc_htop);
+            let (used, cache_buff, _) = calculate_host_memory_usage(&v, self.mem_calc_htop);
             let mut m = MemoryMetrics {
                 total: v.mem_total,
                 used,
@@ -243,5 +259,122 @@ impl MemoryCollector {
             swap_used,
             mem_pct,
         })
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct SwapSample {
+    swap_in: Option<u64>,
+    swap_out: Option<u64>,
+    at: Option<std::time::Instant>,
+}
+
+fn parse_swap_sample(content: &str) -> SwapSample {
+    let mut sample = SwapSample::default();
+    for line in content.lines() {
+        if sample.swap_in.is_some() && sample.swap_out.is_some() {
+            break;
+        }
+        let Some((key, value)) = line.split_once(' ') else {
+            continue;
+        };
+        let slot = match key {
+            "pswpin" => &mut sample.swap_in,
+            "pswpout" => &mut sample.swap_out,
+            _ => continue,
+        };
+        if let Ok(v) = value.parse::<u64>() {
+            *slot = Some(v);
+        }
+    }
+    sample
+}
+
+fn swap_rates(prev: SwapSample, cur: SwapSample, seconds: f64, page_size: f64) -> Option<[u64; 2]> {
+    let delta =
+        |cur: Option<u64>, prev: Option<u64>| -> Option<u64> { Some(cur?.saturating_sub(prev?)) };
+    let swap_in = delta(cur.swap_in, prev.swap_in)?;
+    let swap_out = delta(cur.swap_out, prev.swap_out)?;
+    Some([
+        (swap_in as f64 * page_size / seconds).round() as u64,
+        (swap_out as f64 * page_size / seconds).round() as u64,
+    ])
+}
+
+fn in_root_cgroup_v2() -> bool {
+    let Some(dir) = cgroup_v2_dir() else {
+        return false;
+    };
+    if !std::path::Path::new(&format!("{dir}/cgroup.controllers")).exists() {
+        return false;
+    }
+    !std::path::Path::new(&format!("{dir}/cgroup.type")).exists()
+}
+
+pub struct SwapTracker {
+    prev: HashMap<u16, SwapSample>,
+    resolved: bool,
+    scoped: bool,
+    cgroup_dir: Option<String>,
+}
+
+impl Default for SwapTracker {
+    fn default() -> Self {
+        Self {
+            prev: HashMap::new(),
+            resolved: false,
+            scoped: false,
+            cgroup_dir: None,
+        }
+    }
+}
+
+impl SwapTracker {
+    pub fn update(&mut self, cache_time_ms: u16, force_use_cgroup: bool) -> Option<[u64; 2]> {
+        if !self.resolved {
+            self.resolved = true;
+            self.scoped =
+                (force_use_cgroup || crate::monitoring::cpu::detect_lxc()) && !in_root_cgroup_v2();
+            if self.scoped {
+                self.cgroup_dir = cgroup_v2_dir();
+            }
+        }
+        let path = if self.scoped {
+            format!("{}/memory.stat", self.cgroup_dir.as_ref()?)
+        } else {
+            "/proc/vmstat".to_string()
+        };
+        let content = fs::read_to_string(&path).unwrap_or_default();
+        let mut cur = parse_swap_sample(&content);
+        cur.at = Some(std::time::Instant::now());
+        let prev = self.prev.insert(cache_time_ms, cur)?;
+        let seconds = cur.at?.duration_since(prev.at?).as_secs_f64();
+        if seconds <= 0.0 {
+            return None;
+        }
+        let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+        let page_size = if page_size > 0 {
+            page_size as f64
+        } else {
+            4096.0
+        };
+        swap_rates(prev, cur, seconds, page_size)
+    }
+}
+
+#[cfg(test)]
+mod swap_tests {
+    use super::*;
+
+    #[test]
+    fn swap_sample_and_rates() {
+        let prev = parse_swap_sample("nr_free_pages 1\npswpin 10\npswpout 20\npgmajfault 100\n");
+        let cur = parse_swap_sample("nr_free_pages 1\npswpin 70\npswpout 20\npgmajfault 220\n");
+        assert_eq!(swap_rates(prev, cur, 60.0, 4096.0), Some([4096, 0]));
+        assert_eq!(swap_rates(cur, cur, 60.0, 4096.0), Some([0, 0]));
+        let missing = parse_swap_sample("pswpin 1\npgmajfault 1\n");
+        assert_eq!(swap_rates(missing, cur, 60.0, 4096.0), None);
+        let reset = parse_swap_sample("pswpin 5\npswpout 5\n");
+        assert_eq!(swap_rates(cur, reset, 60.0, 4096.0), Some([0, 0]));
     }
 }

@@ -38,7 +38,10 @@ fn is_gpu_key(key: &str) -> bool {
 
 fn is_gpu_chip(chip: &str) -> bool {
     let c = chip.trim().to_ascii_lowercase();
-    matches!(c.as_str(), "xe" | "i915" | "amdgpu" | "radeon" | "nvidia" | "nouveau")
+    matches!(
+        c.as_str(),
+        "xe" | "i915" | "amdgpu" | "radeon" | "nvidia" | "nouveau"
+    )
 }
 
 fn read_trim(path: &Path) -> String {
@@ -208,10 +211,8 @@ fn read_fans_from(list: &[(String, String, PathBuf)]) -> Vec<(String, String, u1
     let mut out = Vec::with_capacity(list.len());
     for (key, chip, input) in list {
         if let Ok(raw) = fs::read_to_string(input) {
-            if let Ok(rpm) = raw.trim().parse::<i64>() {
-                if rpm >= 0 && rpm <= u16::MAX as i64 {
-                    out.push((key.clone(), chip.clone(), rpm as u16));
-                }
+            if let Ok(rpm) = raw.trim().parse::<u64>() {
+                out.push((key.clone(), chip.clone(), rpm.min(u16::MAX as u64) as u16));
             }
         }
     }
@@ -371,9 +372,7 @@ impl SensorCollector {
         }
     }
 
-    fn discovery(
-        &self,
-    ) -> (Vec<(String, PathBuf)>, Vec<(String, String, PathBuf)>) {
+    fn discovery(&self) -> (Vec<(String, PathBuf)>, Vec<(String, String, PathBuf)>) {
         let mut guard = self.discovery.lock().unwrap();
         let stale = guard
             .as_ref()
@@ -454,7 +453,7 @@ impl SensorCollector {
 
 #[cfg(test)]
 mod tests {
-    use super::normalize_sensor_key;
+    use super::{normalize_sensor_key, read_fans_from};
 
     #[test]
     fn sensor_keys_match_go_agent() {
@@ -463,6 +462,27 @@ mod tests {
             "coretemp_package_id_0"
         );
         assert_eq!(normalize_sensor_key("nvme", "Composite"), "nvme_composite");
-        assert_eq!(normalize_sensor_key("coretemp", "Core 3"), "coretemp_core_3");
+        assert_eq!(
+            normalize_sensor_key("coretemp", "Core 3"),
+            "coretemp_core_3"
+        );
+    }
+
+    #[test]
+    fn fan_speed_capped_at_u16_max() {
+        let dir = std::env::temp_dir().join(format!("beszel-fan-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let fast = dir.join("fan1_input");
+        let normal = dir.join("fan2_input");
+        std::fs::write(&fast, "70000\n").unwrap();
+        std::fs::write(&normal, "1200\n").unwrap();
+        let list = vec![
+            ("chip_fan1".to_string(), "chip".to_string(), fast),
+            ("chip_fan2".to_string(), "chip".to_string(), normal),
+        ];
+        let fans = read_fans_from(&list);
+        assert_eq!(fans[0].2, u16::MAX);
+        assert_eq!(fans[1].2, 1200);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

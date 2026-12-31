@@ -263,6 +263,7 @@ impl FingerprintResponse {
 pub struct WiFi {
     pub ssid: String,
     pub signal: Option<f64>,
+    pub ap: bool,
 }
 
 impl WiFi {
@@ -271,6 +272,9 @@ impl WiFi {
         push_text(&mut pairs, 0, &self.ssid);
         if let Some(s) = self.signal {
             pairs.push((1, float(s)));
+        }
+        if self.ap {
+            pairs.push((2, boolv(true)));
         }
         map(pairs)
     }
@@ -288,6 +292,8 @@ pub struct FsStats {
     pub disk_read_bytes: u64,
     pub disk_write_bytes: u64,
     pub disk_io_stats: [f64; 6],
+    pub inodes_total: f64,
+    pub inodes_used: f64,
 }
 
 impl FsStats {
@@ -303,6 +309,8 @@ impl FsStats {
                 arr(self.disk_io_stats.iter().map(|v| float(*v)).collect()),
             ));
         }
+        push_float(&mut pairs, 11, self.inodes_total);
+        push_float(&mut pairs, 12, self.inodes_used);
         map(pairs)
     }
 }
@@ -419,6 +427,11 @@ pub struct Stats {
     pub mem_bytes: [u64; 4],
     pub max_mem_bytes: u64,
     pub swap_bytes: [u64; 2],
+    pub tcp_connections: [u32; 3],
+    pub network_interface_errors: BTreeMap<String, [u64; 4]>,
+    pub inodes_total: f64,
+    pub inodes_used: f64,
+    pub swap_io: Option<[u64; 2]>,
 }
 
 impl Stats {
@@ -583,6 +596,37 @@ impl Stats {
         if self.swap_bytes != [0, 0] {
             p.push((42, arr(self.swap_bytes.iter().map(|v| uint(*v)).collect())));
         }
+        if self.tcp_connections != [0, 0, 0] {
+            p.push((
+                43,
+                arr(self
+                    .tcp_connections
+                    .iter()
+                    .map(|v| uint(*v as u64))
+                    .collect()),
+            ));
+        }
+        if !self.network_interface_errors.is_empty() {
+            p.push((
+                44,
+                Value::Map(
+                    self.network_interface_errors
+                        .iter()
+                        .map(|(k, v)| {
+                            (
+                                text(k),
+                                arr(vec![uint(v[0]), uint(v[1]), uint(v[2]), uint(v[3])]),
+                            )
+                        })
+                        .collect(),
+                ),
+            ));
+        }
+        push_float(&mut p, 45, self.inodes_total);
+        push_float(&mut p, 46, self.inodes_used);
+        if let Some(swap_io) = self.swap_io {
+            p.push((47, arr(vec![uint(swap_io[0]), uint(swap_io[1])])));
+        }
         map(p)
     }
 }
@@ -614,6 +658,7 @@ pub struct Info {
     pub package_updates: Vec<u16>,
     pub wifi: BTreeMap<String, WiFi>,
     pub systemd_logs: bool,
+    pub inodes_pct: f64,
 }
 
 impl Info {
@@ -690,6 +735,7 @@ impl Info {
         if self.systemd_logs {
             p.push((27, boolv(true)));
         }
+        push_float(&mut p, 31, self.inodes_pct);
         map(p)
     }
 }
@@ -1032,9 +1078,7 @@ impl CombinedData {
                 // Go sends null when Docker is unavailable, [] when it
                 // is connected with no containers.
                 match &self.containers {
-                    Some(containers) => {
-                        arr(containers.iter().map(|c| c.to_value()).collect())
-                    }
+                    Some(containers) => arr(containers.iter().map(|c| c.to_value()).collect()),
                     None => Value::Null,
                 },
             ),
@@ -1326,5 +1370,58 @@ mod tests {
         assert!(map_get(&value, 1).is_some());
         assert!(matches!(map_get(&value, 2), Some(Value::Null)));
         assert!(matches!(map_get(&value, 6), Some(Value::Map(_))));
+    }
+
+    #[test]
+    fn stats_v022_keys_omitzero_and_present_zero() {
+        let empty = Stats::default().to_value();
+        for key in [43, 44, 45, 46, 47] {
+            assert!(map_get(&empty, key).is_none(), "key {key}");
+        }
+        let stats = Stats {
+            tcp_connections: [22, 4, 43],
+            network_interface_errors: BTreeMap::from([("eth0".to_string(), [0, 3, 1, 2])]),
+            inodes_total: 1000.0,
+            inodes_used: 250.0,
+            swap_io: Some([0, 0]),
+            ..Default::default()
+        };
+        let value = stats.to_value();
+        assert_eq!(
+            map_get(&value, 43),
+            Some(&arr(vec![uint(22), uint(4), uint(43)]))
+        );
+        assert_eq!(
+            map_get(&value, 44),
+            Some(&Value::Map(vec![(
+                text("eth0"),
+                arr(vec![uint(0), uint(3), uint(1), uint(2)])
+            )]))
+        );
+        assert_eq!(map_get(&value, 45), Some(&float(1000.0)));
+        assert_eq!(map_get(&value, 46), Some(&float(250.0)));
+        assert_eq!(map_get(&value, 47), Some(&arr(vec![uint(0), uint(0)])));
+        let fs = FsStats {
+            inodes_total: 1000.0,
+            inodes_used: 250.0,
+            ..Default::default()
+        }
+        .to_value();
+        assert_eq!(map_get(&fs, 11), Some(&float(1000.0)));
+        assert_eq!(map_get(&fs, 12), Some(&float(250.0)));
+        let info = Info {
+            inodes_pct: 25.0,
+            ..Default::default()
+        }
+        .to_value();
+        assert_eq!(map_get(&info, 31), Some(&float(25.0)));
+        assert!(map_get(&Info::default().to_value(), 31).is_none());
+        let wifi = WiFi {
+            ssid: "HomeNet".into(),
+            signal: Some(-65.0),
+            ap: true,
+        }
+        .to_value();
+        assert_eq!(map_get(&wifi, 2), Some(&boolv(true)));
     }
 }

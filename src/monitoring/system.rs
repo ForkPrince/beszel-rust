@@ -266,6 +266,11 @@ pub fn update_info_from_stats(
     info.cpu = stats.cpu;
     info.mem_pct = stats.mem_pct;
     info.disk_pct = stats.disk_pct;
+    info.inodes_pct = if stats.inodes_total > 0.0 {
+        crate::config::round_two(stats.inodes_used / stats.inodes_total * 100.0)
+    } else {
+        0.0
+    };
     info.load_avg = stats.load_avg;
     info.battery = stats.battery;
     info.uptime = uptime();

@@ -410,6 +410,7 @@ impl Agent {
         }
         data.stats.load_avg = read_load_avg();
 
+        data.stats.swap_io = inner.people.swap_io(cache_time_ms);
         if let Some(memory) = inner.people.collect() {
             data.stats.mem_bytes = [memory.total, memory.used, memory.cache_buff, memory.arc];
             data.stats.mem = bytes_to_gigabytes(memory.total);
@@ -433,6 +434,8 @@ impl Agent {
         data.stats.disk_io = disk_result.disk_io;
         data.stats.disk_io_total = disk_result.disk_io_total;
         data.stats.disk_io_stats = disk_result.disk_io_stats;
+        data.stats.inodes_total = disk_result.root_inodes_total;
+        data.stats.inodes_used = disk_result.root_inodes_used;
         data.stats.extra_fs = disk_result.extra.clone();
 
         inner.storage.update(&mut data.stats).await;
@@ -448,6 +451,8 @@ impl Agent {
         let network_result = inner.network.collect(cache_time_ms);
         data.stats.bandwidth = network_result.bandwidth;
         data.stats.network_interfaces = network_result.interfaces.clone();
+        data.stats.network_interface_errors = network_result.interface_errors.clone();
+        data.stats.tcp_connections = crate::monitoring::network::tcp_connections();
         data.stats.wifi = network_result.wifi_signals.clone();
         if cache_time_ms == CACHE_TIME_DEFAULT {
             inner.info.wifi = network_result.wifi.clone();

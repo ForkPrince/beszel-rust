@@ -22,6 +22,7 @@ pub struct DiskCounter {
 #[derive(Clone, Debug)]
 struct TrackedFs {
     mountpoint: String,
+    fstype: String,
     root: bool,
     custom_name: String,
     fs: FsStats,
@@ -32,6 +33,8 @@ pub struct DiskResult {
     pub root_total_gb: f64,
     pub root_used_gb: f64,
     pub root_pct: f64,
+    pub root_inodes_total: f64,
+    pub root_inodes_used: f64,
     pub root_name: String,
     pub extra: BTreeMap<String, FsStats>,
     pub disk_io: [u64; 2],
@@ -50,7 +53,12 @@ pub fn parse_diskstats(content: &str) -> BTreeMap<String, DiskCounter> {
         // /proc/diskstats: major minor name reads_completed reads_merged sectors_read
         // ms_reading writes_completed writes_merged sectors_written ms_writing
         // in_progress ms_io weighted_ms
-        let p = |i: usize| fields.get(i).and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
+        let p = |i: usize| {
+            fields
+                .get(i)
+                .and_then(|v| v.parse::<u64>().ok())
+                .unwrap_or(0)
+        };
         let sectors_read = p(5);
         let sectors_written = p(9);
         out.insert(
@@ -191,10 +199,7 @@ fn prefix_related(a: &str, b: &str) -> bool {
     !a.is_empty() && !b.is_empty() && a != b && (a.starts_with(b) || b.starts_with(a))
 }
 
-fn find_io_device(
-    filesystem: &str,
-    counters: &BTreeMap<String, DiskCounter>,
-) -> Option<String> {
+fn find_io_device(filesystem: &str, counters: &BTreeMap<String, DiskCounter>) -> Option<String> {
     let target = normalize_device(filesystem);
     if target.is_empty() {
         return None;
@@ -211,7 +216,9 @@ fn find_io_device(
             let ops = d.read_count.saturating_add(d.write_count);
             if best
                 .as_ref()
-                .map(|(bn, bb, bo)| bytes > *bb || (bytes == *bb && (ops > *bo || (ops == *bo && name < bn))))
+                .map(|(bn, bb, bo)| {
+                    bytes > *bb || (bytes == *bb && (ops > *bo || (ops == *bo && name < bn)))
+                })
                 .unwrap_or(true)
             {
                 best = Some((name.clone(), bytes, ops));
@@ -221,13 +228,17 @@ fn find_io_device(
     best.map(|(n, _, _)| n)
 }
 
-pub fn statvfs_usage(mountpoint: &str) -> Option<(u64, u64, f64)> {
+pub fn statvfs_usage(mountpoint: &str) -> Option<(u64, u64, f64, f64, f64)> {
     let c = CString::new(mountpoint).ok()?;
     let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
     if unsafe { libc::statvfs(c.as_ptr(), &mut st) } != 0 {
         return None;
     }
-    let frsize = if st.f_frsize > 0 { st.f_frsize as u64 } else { st.f_bsize as u64 };
+    let frsize = if st.f_frsize > 0 {
+        st.f_frsize as u64
+    } else {
+        st.f_bsize as u64
+    };
     let total = (st.f_blocks as u64).saturating_mul(frsize);
     // gopsutil disk.Usage: Used = Total - Free (f_bfree, includes reserved
     // blocks), UsedPercent = Used / (Used + Available). Using f_bavail for
@@ -240,7 +251,9 @@ pub fn statvfs_usage(mountpoint: &str) -> Option<(u64, u64, f64)> {
     } else {
         0.0
     };
-    Some((total, used, pct))
+    let inodes_total = st.f_files as f64;
+    let inodes_used = (st.f_files as u64).saturating_sub(st.f_ffree as u64) as f64;
+    Some((total, used, pct, inodes_total, inodes_used))
 }
 
 fn io_time_delta(current: u64, previous: u64) -> u64 {
@@ -297,10 +310,10 @@ impl DiskCollector {
             }) {
                 let key = find_io_device(&p.device, &counters)
                     .unwrap_or_else(|| normalize_device(&p.device));
-                self.add_fs(key, &p.mountpoint, true, &configured_name);
+                self.add_fs(key, &p.mountpoint, &p.fstype, true, &configured_name);
                 has_root = true;
             } else if let Some(key) = find_io_device(&configured_dev, &counters) {
-                self.add_fs(key.clone(), &root_mp, true, &configured_name);
+                self.add_fs(key.clone(), &root_mp, "", true, &configured_name);
                 has_root = true;
             }
         }
@@ -317,10 +330,10 @@ impl DiskCollector {
                 {
                     let key = find_io_device(&p.device, &counters)
                         .unwrap_or_else(|| normalize_device(&p.device));
-                    self.add_fs(key, &p.mountpoint, false, &custom);
+                    self.add_fs(key, &p.mountpoint, &p.fstype, false, &custom);
                 } else if statvfs_usage(&fs_entry).is_some() {
                     let key = normalize_device(&fs_entry);
-                    self.add_fs(key, &fs_entry, false, &custom);
+                    self.add_fs(key, &fs_entry, "", false, &custom);
                 }
             }
         }
@@ -328,7 +341,7 @@ impl DiskCollector {
         for m in &mounts {
             if !has_root && m.mountpoint == root_mp {
                 if let Some(key) = find_io_device(&m.device, &counters) {
-                    self.add_fs(key, &m.mountpoint, true, "");
+                    self.add_fs(key, &m.mountpoint, &m.fstype, true, "");
                     has_root = true;
                 }
             }
@@ -347,14 +360,17 @@ impl DiskCollector {
                     };
                     let key = find_io_device(&raw_dev, &counters)
                         .unwrap_or_else(|| normalize_device(&raw_dev));
-                    self.add_fs(key, &m.mountpoint, false, &custom);
+                    self.add_fs(key, &m.mountpoint, &m.fstype, false, &custom);
                 }
             }
         }
 
         if let Ok(entries) = fs::read_dir("/extra-filesystems") {
-            let existing: std::collections::HashSet<String> =
-                self.fs_stats.values().map(|f| f.mountpoint.clone()).collect();
+            let existing: std::collections::HashSet<String> = self
+                .fs_stats
+                .values()
+                .map(|f| f.mountpoint.clone())
+                .collect();
             for entry in entries.flatten() {
                 if entry.path().is_dir() {
                     let folder = entry.file_name().to_string_lossy().to_string();
@@ -363,7 +379,12 @@ impl DiskCollector {
                         continue;
                     }
                     let (dev, custom) = parse_filesystem_entry(&folder);
-                    self.add_fs(dev, &mountpoint, false, &custom);
+                    let fstype = mounts
+                        .iter()
+                        .find(|m| m.mountpoint == mountpoint)
+                        .map(|m| m.fstype.clone())
+                        .unwrap_or_default();
+                    self.add_fs(dev, &mountpoint, &fstype, false, &custom);
                 }
             }
         }
@@ -379,12 +400,17 @@ impl DiskCollector {
                 })
                 .map(|(n, _)| n.clone())
                 .unwrap_or_else(|| "root".to_string());
-            self.add_fs(key, &root_mp, true, "");
+            let fstype = mounts
+                .iter()
+                .find(|m| m.mountpoint == root_mp)
+                .map(|m| m.fstype.clone())
+                .unwrap_or_default();
+            self.add_fs(key, &root_mp, &fstype, true, "");
         }
 
         // Prune extra filesystems duplicating root capacity/usage.
         if let Some(root) = self.fs_stats.values().find(|f| f.root).cloned() {
-            if let (Some((rt, ru, _)), Some(rp)) = (
+            if let (Some((rt, ru, _, _, _)), Some(rp)) = (
                 statvfs_usage(&root.mountpoint),
                 Some(root.mountpoint.clone()),
             ) {
@@ -394,7 +420,7 @@ impl DiskCollector {
                     .iter()
                     .filter(|(_, f)| !f.root)
                     .filter_map(|(k, f)| {
-                        let (t, u, _) = statvfs_usage(&f.mountpoint)?;
+                        let (t, u, _, _, _) = statvfs_usage(&f.mountpoint)?;
                         let tol = 16 * 1024 * 1024u64;
                         if rt.abs_diff(t) <= tol && ru.abs_diff(u) <= tol {
                             Some(k.clone())
@@ -424,7 +450,14 @@ impl DiskCollector {
         }
     }
 
-    fn add_fs(&mut self, key: String, mountpoint: &str, root: bool, custom_name: &str) {
+    fn add_fs(
+        &mut self,
+        key: String,
+        mountpoint: &str,
+        fstype: &str,
+        root: bool,
+        custom_name: &str,
+    ) {
         if key.is_empty() || self.fs_stats.contains_key(&key) {
             return;
         }
@@ -432,6 +465,7 @@ impl DiskCollector {
             key,
             TrackedFs {
                 mountpoint: mountpoint.to_string(),
+                fstype: fstype.to_string(),
                 root,
                 custom_name: custom_name.to_string(),
                 fs: FsStats {
@@ -456,14 +490,22 @@ impl DiskCollector {
             if cache_extra && !stats.root {
                 continue;
             }
+            stats.fs.inodes_total = 0.0;
+            stats.fs.inodes_used = 0.0;
             match statvfs_usage(&stats.mountpoint) {
-                Some((total, used, pct)) => {
+                Some((total, used, pct, inodes_total, inodes_used)) => {
                     stats.fs.disk_total = bytes_to_gigabytes(total);
                     stats.fs.disk_used = bytes_to_gigabytes(used);
+                    if stats.fstype != "zfs" {
+                        stats.fs.inodes_total = inodes_total;
+                        stats.fs.inodes_used = inodes_used;
+                    }
                     if stats.root {
                         result.root_total_gb = stats.fs.disk_total;
                         result.root_used_gb = stats.fs.disk_used;
                         result.root_pct = pct;
+                        result.root_inodes_total = stats.fs.inodes_total;
+                        result.root_inodes_used = stats.fs.inodes_used;
                         if !stats.custom_name.is_empty() {
                             result.root_name = stats.custom_name.clone();
                         }
@@ -519,16 +561,13 @@ impl DiskCollector {
             }
             let delta_read_time = io_time_delta(d.read_time, prev.read_time);
             let delta_write_time = io_time_delta(d.write_time, prev.write_time);
-            let read_time_pct =
-                round_two(delta_read_time as f64 / ms_elapsed as f64 * 100.0);
-            let write_time_pct =
-                round_two(delta_write_time as f64 / ms_elapsed as f64 * 100.0);
+            let read_time_pct = round_two(delta_read_time as f64 / ms_elapsed as f64 * 100.0);
+            let write_time_pct = round_two(delta_write_time as f64 / ms_elapsed as f64 * 100.0);
             let io_util = round_two(
                 io_time_delta(d.io_time, prev.io_time) as f64 / ms_elapsed as f64 * 100.0,
             );
             let weighted = round_two(
-                io_time_delta(d.weighted_io, prev.weighted_io) as f64 / ms_elapsed as f64
-                    * 100.0,
+                io_time_delta(d.weighted_io, prev.weighted_io) as f64 / ms_elapsed as f64 * 100.0,
             );
             let delta_rc = d.read_count.saturating_sub(prev.read_count);
             let delta_wc = d.write_count.saturating_sub(prev.write_count);
@@ -559,8 +598,14 @@ impl DiskCollector {
                 if stats.root {
                     result.disk_io = [read_bps, write_bps];
                     result.disk_io_total = [d.read_bytes, d.write_bytes];
-                    result.disk_io_stats =
-                        [read_time_pct, write_time_pct, io_util, r_await, w_await, weighted];
+                    result.disk_io_stats = [
+                        read_time_pct,
+                        write_time_pct,
+                        io_util,
+                        r_await,
+                        w_await,
+                        weighted,
+                    ];
                 }
             }
         }

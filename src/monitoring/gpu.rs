@@ -17,8 +17,6 @@ use std::io::{BufRead, BufReader};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-const MEBIBYTES_IN_A_MEGABYTE: f64 = 1.024; // nvidia-smi reports MiB
-
 #[derive(Clone, Debug, Default)]
 struct Accum {
     name: String,
@@ -99,8 +97,8 @@ pub fn parse_nvidia_smi_line(line: &str) -> Option<GpuSample> {
         id: fields[0].trim().to_string(),
         name: clean_name(fields[1]),
         temperature: parse(fields[2]),
-        memory_used: parse(fields[3]) / MEBIBYTES_IN_A_MEGABYTE,
-        memory_total: parse(fields[4]) / MEBIBYTES_IN_A_MEGABYTE,
+        memory_used: parse(fields[3]),
+        memory_total: parse(fields[4]),
         usage: parse(fields[5]),
         power: parse(fields[6]),
         ..Default::default()
@@ -251,7 +249,10 @@ impl GpuManager {
                         .iter()
                         .map(|(name, sum)| {
                             let prev_sum = prev.engines_sum.get(name).copied().unwrap_or(0.0);
-                            (name.clone(), round_two((sum - prev_sum) / delta_count as f64))
+                            (
+                                name.clone(),
+                                round_two((sum - prev_sum) / delta_count as f64),
+                            )
                         })
                         .collect(),
                     ..Default::default()
@@ -389,7 +390,8 @@ fn run_nvidia_smi(manager: GpuManager) {
 // ---------------------------------------------------------------------------
 
 mod nvml {
-    use super::{clean_name, GpuManager, GpuSample, MEBIBYTES_IN_A_MEGABYTE};
+    use super::{clean_name, GpuManager, GpuSample};
+    use crate::config::round_two;
     use std::ffi::{c_char, c_int, c_uint, c_void, CString};
     use std::time::Duration;
 
@@ -731,8 +733,8 @@ mod nvml {
                         }
                     };
                     if total > 0 {
-                        mem_used = used as f64 / 1024.0 / 1024.0 / MEBIBYTES_IN_A_MEGABYTE;
-                        mem_total = total as f64 / 1024.0 / 1024.0 / MEBIBYTES_IN_A_MEGABYTE;
+                        mem_used = round_two(used as f64 / 1_048_576.0);
+                        mem_total = round_two(total as f64 / 1_048_576.0);
                     }
                 }
 
@@ -794,7 +796,6 @@ mod nvml {
     }
 }
 
-
 // ---------------------------------------------------------------------------
 // AMD (rocm-smi + sysfs), Intel (intel_gpu_top + sysfs), nvtop, tegrastats
 // ---------------------------------------------------------------------------
@@ -818,8 +819,8 @@ fn read_sysfs_string(path: &std::path::Path) -> Option<String> {
 }
 
 fn drm_cards(vendor: &str) -> Vec<std::path::PathBuf> {
-    let root = std::env::var("BESZEL_DRM_SYSFS_ROOT")
-        .unwrap_or_else(|_| "/sys/class/drm".to_string());
+    let root =
+        std::env::var("BESZEL_DRM_SYSFS_ROOT").unwrap_or_else(|_| "/sys/class/drm".to_string());
     let mut cards = Vec::new();
     if let Ok(entries) = std::fs::read_dir(&root) {
         let mut paths: Vec<_> = entries.flatten().map(|e| e.path()).collect();
@@ -877,8 +878,8 @@ fn intel_cards() -> Vec<(std::path::PathBuf, std::path::PathBuf)> {
 }
 
 fn xe_device_path() -> Option<std::path::PathBuf> {
-    let root = std::env::var("BESZEL_DRM_SYSFS_ROOT")
-        .unwrap_or_else(|_| "/sys/class/drm".to_string());
+    let root =
+        std::env::var("BESZEL_DRM_SYSFS_ROOT").unwrap_or_else(|_| "/sys/class/drm".to_string());
     let entries = std::fs::read_dir(&root).ok()?;
     for entry in entries.flatten() {
         let name = entry.file_name().to_string_lossy().to_string();
@@ -922,8 +923,7 @@ fn lookup_amdgpu_name(device_id: &str, revision: &str) -> Option<String> {
         }
         // Format: <device_id>, <revision_id>, <name>
         let mut parts = line.splitn(3, ',');
-        let (Some(id), Some(rev), Some(name)) = (parts.next(), parts.next(), parts.next())
-        else {
+        let (Some(id), Some(rev), Some(name)) = (parts.next(), parts.next(), parts.next()) else {
             continue;
         };
         if id.trim().eq_ignore_ascii_case(device_id) {
@@ -1150,7 +1150,10 @@ fn run_intel_sysfs(manager: GpuManager) {
                 paths.sort();
                 for path in paths {
                     let name = path.file_name().unwrap_or_default().to_string_lossy();
-                    if name.starts_with("energy") && name.ends_with("_input") && name != "energy1_input" {
+                    if name.starts_with("energy")
+                        && name.ends_with("_input")
+                        && name != "energy1_input"
+                    {
                         if let Some(pkg_energy) = read_sysfs_f64(&path) {
                             power_pkg = power_from(format!("{id}:{name}"), pkg_energy as u64);
                         }
@@ -1174,12 +1177,20 @@ fn run_intel_sysfs(manager: GpuManager) {
                     }
                 }
             }
-            let mem_used = ["mem_info_vram_used", "mem_info_lmem_used", "mem_info_local_mem_used"]
-                .iter()
-                .find_map(|f| read_sysfs_f64(&device.join(f)));
-            let mem_total = ["mem_info_vram_total", "mem_info_lmem_total", "mem_info_local_mem_total"]
-                .iter()
-                .find_map(|f| read_sysfs_f64(&device.join(f)));
+            let mem_used = [
+                "mem_info_vram_used",
+                "mem_info_lmem_used",
+                "mem_info_local_mem_used",
+            ]
+            .iter()
+            .find_map(|f| read_sysfs_f64(&device.join(f)));
+            let mem_total = [
+                "mem_info_vram_total",
+                "mem_info_lmem_total",
+                "mem_info_local_mem_total",
+            ]
+            .iter()
+            .find_map(|f| read_sysfs_f64(&device.join(f)));
             let name = read_sysfs_string(&device.join("product_name"))
                 .or_else(|| read_sysfs_string(&device.join("name")))
                 .unwrap_or_else(|| format!("Intel GPU {id}"));
@@ -1212,7 +1223,10 @@ fn run_intel_sysfs(manager: GpuManager) {
 
 /// Parse one intel_gpu_top -J sample object.
 pub fn parse_intel_gpu_top_sample(value: &serde_json::Value) -> Option<GpuSample> {
-    let power_gpu = value.pointer("/power/GPU").and_then(|v| v.as_f64()).unwrap_or(0.0);
+    let power_gpu = value
+        .pointer("/power/GPU")
+        .and_then(|v| v.as_f64())
+        .unwrap_or(0.0);
     let power_pkg = value
         .pointer("/power/Package")
         .and_then(|v| v.as_f64())
@@ -1282,8 +1296,7 @@ fn run_intel_gpu_top(manager: GpuManager) {
                         }
                         while let Some((object, rest)) = extract_json_object(&buffer) {
                             buffer = rest;
-                            let Ok(value) =
-                                serde_json::from_str::<serde_json::Value>(&object)
+                            let Ok(value) = serde_json::from_str::<serde_json::Value>(&object)
                             else {
                                 continue;
                             };
@@ -1604,8 +1617,8 @@ mod tests {
         assert_eq!(sample.id, "0");
         assert_eq!(sample.name, "GeForce RTX 4060 Ti");
         assert_eq!(sample.temperature, 42.0);
-        assert!((sample.memory_used - 1000.0).abs() < 0.01);
-        assert!((sample.memory_total - 16000.0).abs() < 0.01);
+        assert_eq!(sample.memory_used, 1024.0);
+        assert_eq!(sample.memory_total, 16384.0);
         assert_eq!(sample.usage, 37.0);
         assert_eq!(sample.power, 85.5);
     }
@@ -1652,10 +1665,8 @@ mod tests {
 
     #[test]
     fn parses_tegrastats_line() {
-        let sample = parse_tegrastats(
-            "RAM 2048/8192MB GR3D_FREQ 37% tj@51.5C GPU_SOC 4500mW",
-        )
-        .unwrap();
+        let sample =
+            parse_tegrastats("RAM 2048/8192MB GR3D_FREQ 37% tj@51.5C GPU_SOC 4500mW").unwrap();
         assert_eq!(sample.memory_used, 2048.0);
         assert_eq!(sample.usage, 37.0);
         assert_eq!(sample.temperature, 51.5);
