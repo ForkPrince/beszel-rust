@@ -336,8 +336,8 @@ pub struct SensorCollector {
     discovery: std::sync::Mutex<
         Option<(
             std::time::Instant,
-            Vec<(String, PathBuf)>,
-            Vec<(String, String, PathBuf)>,
+            std::sync::Arc<Vec<(String, PathBuf)>>,
+            std::sync::Arc<Vec<(String, String, PathBuf)>>,
         )>,
     >,
 }
@@ -372,7 +372,12 @@ impl SensorCollector {
         }
     }
 
-    fn discovery(&self) -> (Vec<(String, PathBuf)>, Vec<(String, String, PathBuf)>) {
+    fn discovery(
+        &self,
+    ) -> (
+        std::sync::Arc<Vec<(String, PathBuf)>>,
+        std::sync::Arc<Vec<(String, String, PathBuf)>>,
+    ) {
         let mut guard = self.discovery.lock().unwrap();
         let stale = guard
             .as_ref()
@@ -382,8 +387,8 @@ impl SensorCollector {
             let root = sys_root();
             *guard = Some((
                 std::time::Instant::now(),
-                discover_temperatures(&root),
-                discover_fans(&root),
+                std::sync::Arc::new(discover_temperatures(&root)),
+                std::sync::Arc::new(discover_fans(&root)),
             ));
         }
         let (_, temps, fans) = guard.as_ref().unwrap();

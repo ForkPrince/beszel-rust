@@ -1000,12 +1000,53 @@ fn native_icmp_probe(
     result
 }
 
+fn ping_time_value(output: &str) -> Option<String> {
+    let bytes = output.as_bytes();
+    for i in 0..bytes.len() {
+        if bytes[i] != b'=' && bytes[i] != b'<' {
+            continue;
+        }
+        let mut j = i + 1;
+        while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+            j += 1;
+        }
+        let start = j;
+        while j < bytes.len() && bytes[j].is_ascii_digit() {
+            j += 1;
+        }
+        if j == start {
+            continue;
+        }
+        if j < bytes.len() && (bytes[j] == b'.' || bytes[j] == b',') {
+            let frac = j + 1;
+            let mut k = frac;
+            while k < bytes.len() && bytes[k].is_ascii_digit() {
+                k += 1;
+            }
+            if k > frac {
+                j = k;
+            }
+        }
+        let value = &output[start..j];
+        while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+            j += 1;
+        }
+        if output[j..].len() >= 2 && output[j..j + 2].eq_ignore_ascii_case("ms") {
+            let after = bytes.get(j + 2);
+            if after
+                .map(|b| !b.is_ascii_alphanumeric() && *b != b'_')
+                .unwrap_or(true)
+            {
+                return Some(value.replace(',', "."));
+            }
+        }
+    }
+    None
+}
+
 fn parse_ping_response(output: &str) -> Result<i64, String> {
-    let re = regex::Regex::new(r"(?i)[=<]\s*([0-9]+(?:[.,][0-9]+)?)\s*ms\b").unwrap();
-    let caps = re
-        .captures(output)
+    let raw = ping_time_value(output)
         .ok_or_else(|| "ping output contains no round-trip time".to_string())?;
-    let raw = caps[1].replace(',', ".");
     let ms: f64 = raw
         .parse()
         .map_err(|_| "invalid round-trip time in ping output".to_string())?;

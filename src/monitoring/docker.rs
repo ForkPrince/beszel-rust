@@ -338,71 +338,83 @@ impl DockerManager {
         let Some(endpoint) = self.endpoint.clone() else {
             return Err("docker not configured".to_string());
         };
-        let request = format!(
-            "GET {path} HTTP/1.1\r\nHost: localhost\r\nUser-Agent: Docker-Client/\r\nAccept: application/json\r\nConnection: close\r\n\r\n"
-        );
-        let fut = async move {
-            let raw = match endpoint {
-                Endpoint::Unix(path) => {
-                    let mut stream = UnixStream::connect(&path).await?;
-                    stream.write_all(request.as_bytes()).await?;
-                    let mut buf = Vec::new();
-                    stream.read_to_end(&mut buf).await?;
-                    buf
-                }
-                Endpoint::Tcp(addr) => {
-                    let mut stream = tokio::net::TcpStream::connect(&addr).await?;
-                    stream.write_all(request.as_bytes()).await?;
-                    let mut buf = Vec::new();
-                    stream.read_to_end(&mut buf).await?;
-                    buf
-                }
-            };
-            Ok::<Vec<u8>, std::io::Error>(raw)
-        };
-        let raw = tokio::time::timeout(self.timeout, fut)
-            .await
-            .map_err(|_| "docker request timed out".to_string())?
-            .map_err(|e| e.to_string())?;
-        let Some(split) = raw.windows(4).position(|w| w == b"\r\n\r\n") else {
-            return Err("invalid docker response".to_string());
-        };
-        let head = String::from_utf8_lossy(&raw[..split]);
-        let mut lines = head.lines();
-        let status_line = lines.next().unwrap_or("");
-        let status = status_line
-            .split_whitespace()
-            .nth(1)
-            .and_then(|v| v.parse::<u16>().ok())
-            .unwrap_or(0);
-        let mut headers = HashMap::new();
-        for line in lines {
-            if let Some((k, v)) = line.split_once(':') {
-                headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
-            }
-        }
-        let body = &raw[split + 4..];
-        let body = if headers
-            .get("transfer-encoding")
-            .map(|v| v.to_ascii_lowercase().contains("chunked"))
-            .unwrap_or(false)
-        {
-            decode_chunked(body)
-        } else {
-            body.to_vec()
-        };
-        if let Some(server) = headers.get("server") {
+        let resp = docker_request(&endpoint, self.timeout, path).await?;
+        if let Some(server) = resp.headers.get("server") {
             if server.starts_with("Libpod") {
                 self.is_podman = true;
             }
         }
-        Ok(HttpResponse {
-            status,
-            headers,
-            body,
-        })
+        Ok(resp)
     }
+}
 
+async fn docker_request(
+    endpoint: &Endpoint,
+    timeout: Duration,
+    path: &str,
+) -> Result<HttpResponse, String> {
+    let endpoint = endpoint.clone();
+    let request = format!(
+        "GET {path} HTTP/1.1\r\nHost: localhost\r\nUser-Agent: Docker-Client/\r\nAccept: application/json\r\nConnection: close\r\n\r\n"
+    );
+    let fut = async move {
+        let raw = match endpoint {
+            Endpoint::Unix(path) => {
+                let mut stream = UnixStream::connect(&path).await?;
+                stream.write_all(request.as_bytes()).await?;
+                let mut buf = Vec::new();
+                stream.read_to_end(&mut buf).await?;
+                buf
+            }
+            Endpoint::Tcp(addr) => {
+                let mut stream = tokio::net::TcpStream::connect(&addr).await?;
+                stream.write_all(request.as_bytes()).await?;
+                let mut buf = Vec::new();
+                stream.read_to_end(&mut buf).await?;
+                buf
+            }
+        };
+        Ok::<Vec<u8>, std::io::Error>(raw)
+    };
+    let raw = tokio::time::timeout(timeout, fut)
+        .await
+        .map_err(|_| "docker request timed out".to_string())?
+        .map_err(|e| e.to_string())?;
+    let Some(split) = raw.windows(4).position(|w| w == b"\r\n\r\n") else {
+        return Err("invalid docker response".to_string());
+    };
+    let head = String::from_utf8_lossy(&raw[..split]);
+    let mut lines = head.lines();
+    let status_line = lines.next().unwrap_or("");
+    let status = status_line
+        .split_whitespace()
+        .nth(1)
+        .and_then(|v| v.parse::<u16>().ok())
+        .unwrap_or(0);
+    let mut headers = HashMap::new();
+    for line in lines {
+        if let Some((k, v)) = line.split_once(':') {
+            headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
+        }
+    }
+    let body = &raw[split + 4..];
+    let body = if headers
+        .get("transfer-encoding")
+        .map(|v| v.to_ascii_lowercase().contains("chunked"))
+        .unwrap_or(false)
+    {
+        decode_chunked(body)
+    } else {
+        body.to_vec()
+    };
+    Ok(HttpResponse {
+        status,
+        headers,
+        body,
+    })
+}
+
+impl DockerManager {
     pub fn mark_podman(&mut self, podman: bool) {
         if podman {
             self.is_podman = true;
@@ -452,10 +464,48 @@ impl DockerManager {
         };
         let images: Vec<String> = containers.iter().map(|c| c.image.clone()).collect();
         self.refresh_image_updates(&images);
+        let mut stats_by_index: HashMap<usize, ApiStats> = HashMap::new();
+        if let Some(endpoint) = self.endpoint.clone() {
+            use futures_util::StreamExt;
+            let timeout = self.timeout;
+            let ids: Vec<(usize, String)> = containers
+                .iter()
+                .enumerate()
+                .filter(|(_, ctr)| ctr.id.len() >= 12)
+                .filter(|(_, ctr)| !(self.include_stopped && ctr.state != "running"))
+                .filter(|(_, ctr)| {
+                    let raw_name = ctr
+                        .names
+                        .first()
+                        .map(|n| n.trim_start_matches('/'))
+                        .unwrap_or(&ctr.id[..12]);
+                    !self.is_excluded(raw_name)
+                })
+                .map(|(index, ctr)| (index, ctr.id[..12].to_string()))
+                .collect();
+            let fetched: Vec<(usize, ApiStats)> = futures_util::stream::iter(ids)
+                .map(|(index, id)| {
+                    let endpoint = endpoint.clone();
+                    async move {
+                        let path = format!("/containers/{id}/stats?stream=0&one-shot=1");
+                        let resp = docker_request(&endpoint, timeout, &path).await.ok()?;
+                        if resp.status != 200 {
+                            return None;
+                        }
+                        let api: ApiStats = serde_json::from_slice(&resp.body).ok()?;
+                        Some((index, api))
+                    }
+                })
+                .buffer_unordered(8)
+                .filter_map(|item| async move { item })
+                .collect()
+                .await;
+            stats_by_index = fetched.into_iter().collect();
+        }
         let mut out = Vec::new();
         let mut valid = std::collections::HashSet::new();
         let now = Instant::now();
-        for ctr in containers {
+        for (index, ctr) in containers.into_iter().enumerate() {
             if ctr.id.len() < 12 {
                 continue;
             }
@@ -524,16 +574,8 @@ impl DockerManager {
                 out.push(item);
                 continue;
             }
-            let stats_resp = match self
-                .request(&format!("/containers/{id}/stats?stream=0&one-shot=1"))
-                .await
-            {
-                Ok(r) if r.status == 200 => r,
-                _ => continue,
-            };
-            let api: ApiStats = match serde_json::from_slice(&stats_resp.body) {
-                Ok(s) => s,
-                Err(_) => continue,
+            let Some(api) = stats_by_index.remove(&index) else {
+                continue;
             };
             let disk_io = self.calculate_block_io_rates(
                 &id,

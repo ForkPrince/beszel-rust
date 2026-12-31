@@ -1503,7 +1503,7 @@ pub async fn run_connection_manager(
                     }
                 }
             }
-            _ = ticker.tick() => {}
+            _ = ticker.tick(), if ws_config.is_some() || ssh_server.is_none() => {}
         }
     }
 

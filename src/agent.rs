@@ -431,10 +431,11 @@ impl Agent {
         // Sensors (temperature, fans, battery) and CPU/memory/disk/network are
         // synchronous reads. Storage and containers are async.
         let sensor_result = inner.sensors.collect();
-        data.stats.temperatures = sensor_result.temperatures.clone();
-        data.stats.fans = sensor_result.fans.clone();
+        let dashboard_temp = sensor_result.dashboard_temp;
+        data.stats.temperatures = sensor_result.temperatures;
+        data.stats.fans = sensor_result.fans;
         data.stats.battery = sensor_result.battery;
-        data.stats.batteries = sensor_result.batteries.clone();
+        data.stats.batteries = sensor_result.batteries;
 
         if let Some(gpu) = &inner.gpu {
             let gpu_data = gpu.current(cache_time_ms);
@@ -482,7 +483,6 @@ impl Agent {
         data.stats.disk_io_stats = disk_result.disk_io_stats;
         data.stats.inodes_total = disk_result.root_inodes_total;
         data.stats.inodes_used = disk_result.root_inodes_used;
-        data.stats.extra_fs = disk_result.extra.clone();
 
         inner.storage.update(&mut data.stats).await;
         let filesystems: Vec<(String, String)> = disk_result
@@ -496,12 +496,12 @@ impl Agent {
 
         let network_result = inner.network.collect(cache_time_ms);
         data.stats.bandwidth = network_result.bandwidth;
-        data.stats.network_interfaces = network_result.interfaces.clone();
-        data.stats.network_interface_errors = network_result.interface_errors.clone();
+        data.stats.network_interfaces = network_result.interfaces;
+        data.stats.network_interface_errors = network_result.interface_errors;
         data.stats.tcp_connections = crate::monitoring::network::tcp_connections();
-        data.stats.wifi = network_result.wifi_signals.clone();
+        data.stats.wifi = network_result.wifi_signals;
         if cache_time_ms == CACHE_TIME_DEFAULT {
-            inner.info.wifi = network_result.wifi.clone();
+            inner.info.wifi = network_result.wifi;
             for (iface, ap) in system::collect_wifi_aps() {
                 if let Some(signal) = ap.signal {
                     data.stats
@@ -575,7 +575,7 @@ impl Agent {
             &mut data.info,
             &data.stats,
             &inner.details,
-            sensor_result.dashboard_temp.max(
+            dashboard_temp.max(
                 data.stats
                     .gpu_data
                     .values()
@@ -596,8 +596,7 @@ impl Agent {
             disk_result.root_name.clone()
         };
 
-        // Extra filesystem percentages and custom root name.
-        data.stats.extra_fs = disk_result.extra.clone();
+        data.stats.extra_fs = disk_result.extra;
         data.info.extra_fs_pct = BTreeMap::new();
         for (key, stats) in &data.stats.extra_fs {
             if stats.disk_total > 0.0 {
@@ -615,25 +614,31 @@ impl Agent {
 
         let should_attach =
             cache_time_ms == CACHE_TIME_DEFAULT && (options.include_details || inner.details_dirty);
-        // Encode the no-details form for the cache; details are only
-        // attached to this one response (matching the Go agent).
         let cached_bytes = crate::wire::encode_value(&data.to_value()).unwrap_or_default();
-        inner.cache.insert(
-            cache_time_ms,
-            CacheEntry {
-                data: data.clone(),
-                last_update: Instant::now(),
-                encoded: HashMap::from([(connection_type, cached_bytes.clone())]),
-            },
-        );
         if should_attach {
+            inner.cache.insert(
+                cache_time_ms,
+                CacheEntry {
+                    data: data.clone(),
+                    last_update: Instant::now(),
+                    encoded: HashMap::from([(connection_type, cached_bytes)]),
+                },
+            );
             data.details = Some(inner.details.clone());
             inner.details_dirty = false;
             let bytes = crate::wire::encode_value(&data.to_value()).unwrap_or_default();
             return (bytes, want_data.then_some(data));
         }
-
-        (cached_bytes, want_data.then_some(data))
+        let ret_data = want_data.then(|| data.clone());
+        inner.cache.insert(
+            cache_time_ms,
+            CacheEntry {
+                data,
+                last_update: Instant::now(),
+                encoded: HashMap::from([(connection_type, cached_bytes.clone())]),
+            },
+        );
+        (cached_bytes, ret_data)
     }
 
     pub fn stop(&self) {

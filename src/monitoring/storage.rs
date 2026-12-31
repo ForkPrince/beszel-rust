@@ -4,7 +4,6 @@ use crate::config::get_env;
 use crate::monitoring::run_command;
 use crate::wire::{Stats, ZfsPool};
 use ciborium::Value;
-use regex::Regex;
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -690,13 +689,61 @@ pub async fn zfs_pool_statuses() -> Result<Vec<PoolStatus>, String> {
     parse_zpool_status_output(&out)
 }
 
+fn scan_progress(text: &str) -> Option<&str> {
+    let bytes = text.as_bytes();
+    for i in 0..bytes.len() {
+        if bytes[i] != b'%' {
+            continue;
+        }
+        let mut j = i;
+        while j > 0 && bytes[j - 1].is_ascii_digit() {
+            j -= 1;
+        }
+        let frac_start = j;
+        if j == i || j == 0 || bytes[j - 1] != b'.' {
+            continue;
+        }
+        j -= 1;
+        let int_end = j;
+        while j > 0 && bytes[j - 1].is_ascii_digit() {
+            j -= 1;
+        }
+        if j == int_end || frac_start == i {
+            continue;
+        }
+        let rest = text[i + 1..].trim_start();
+        if rest.len() < text[i + 1..].len() && rest.starts_with("done") {
+            return Some(&text[j..i]);
+        }
+    }
+    None
+}
+
+fn scan_errors(text: &str) -> Option<u64> {
+    let mut rest = text;
+    while let Some(pos) = rest.find("with") {
+        let after = &rest[pos + 4..];
+        let trimmed = after.trim_start();
+        if trimmed.len() < after.len() {
+            let digits: usize = trimmed.bytes().take_while(|b| b.is_ascii_digit()).count();
+            if digits > 0 {
+                let tail = &trimmed[digits..];
+                let tail_trimmed = tail.trim_start();
+                if tail_trimmed.len() < tail.len() && tail_trimmed.starts_with("errors") {
+                    return trimmed[..digits].parse().ok();
+                }
+            }
+        }
+        rest = &rest[pos + 4..];
+    }
+    None
+}
+
 pub fn parse_zpool_status_output(out: &str) -> Result<Vec<PoolStatus>, String> {
     let mut pools: Vec<PoolStatus> = Vec::new();
     let mut in_config = false;
     let mut in_status = false;
     let mut scan_continuation = false;
-    let progress_re = Regex::new(r"(\d+\.\d+)%\s+done").unwrap();
-    let errors_re = Regex::new(r"with\s+(\d+)\s+errors").unwrap();
     for line in out.lines() {
         let trimmed = line.trim();
         if let Some(rest) = trimmed.strip_prefix("pool:") {
@@ -731,11 +778,11 @@ pub fn parse_zpool_status_output(out: &str) -> Result<Vec<PoolStatus>, String> {
             } else {
                 scrub.state = "NONE".into();
             }
-            if let Some(cap) = progress_re.captures(&line_text) {
-                scrub.progress = format!("{}%", &cap[1]);
+            if let Some(progress) = scan_progress(&line_text) {
+                scrub.progress = format!("{progress}%");
             }
-            if let Some(cap) = errors_re.captures(&line_text) {
-                scrub.errors = cap[1].parse().unwrap_or(0);
+            if let Some(errors) = scan_errors(&line_text) {
+                scrub.errors = errors;
             }
             current.scrub = scrub;
             scan_continuation = true;
@@ -754,8 +801,8 @@ pub fn parse_zpool_status_output(out: &str) -> Result<Vec<PoolStatus>, String> {
         } else if in_status {
             in_status = false;
         } else if scan_continuation {
-            if let Some(cap) = progress_re.captures(trimmed) {
-                current.scrub.progress = format!("{}%", &cap[1]);
+            if let Some(progress) = scan_progress(trimmed) {
+                current.scrub.progress = format!("{progress}%");
                 scan_continuation = false;
             } else if !line.starts_with('\t') {
                 scan_continuation = false;
