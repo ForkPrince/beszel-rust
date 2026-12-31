@@ -436,7 +436,7 @@ impl Agent {
         // Sensors (temperature, fans, battery) and CPU/memory/disk/network are
         // synchronous reads. Storage and containers are async.
         let sensor_result = inner.sensors.collect();
-        let dashboard_temp = sensor_result.dashboard_temp;
+        let mut dashboard_temp = sensor_result.dashboard_temp;
         data.stats.temperatures = sensor_result.temperatures;
         data.stats.fans = sensor_result.fans;
         data.stats.battery = sensor_result.battery;
@@ -444,12 +444,22 @@ impl Agent {
 
         if let Some(gpu) = &inner.gpu {
             let gpu_data = gpu.current(cache_time_ms);
+            let mut highest_gpu_temp = 0.0f64;
             for gpu in gpu_data.values() {
                 if gpu.temperature > 0.0 {
                     data.stats
                         .temperatures
                         .insert(gpu.name.clone(), gpu.temperature);
+                    // Dashboard temp follows Go: a configured primary
+                    // sensor wins, GPU temp only fills an unset dashboard.
+                    if inner.sensors.primary_sensor() == gpu.name {
+                        dashboard_temp = gpu.temperature;
+                    }
+                    highest_gpu_temp = highest_gpu_temp.max(gpu.temperature);
                 }
+            }
+            if dashboard_temp == 0.0 {
+                dashboard_temp = highest_gpu_temp;
             }
             data.stats.gpu_data = gpu_data;
         }
@@ -592,13 +602,7 @@ impl Agent {
             &mut data.info,
             &data.stats,
             &inner.details,
-            dashboard_temp.max(
-                data.stats
-                    .gpu_data
-                    .values()
-                    .map(|g| g.temperature)
-                    .fold(0.0_f64, f64::max),
-            ),
+            dashboard_temp,
         );
         data.info.threads = inner.details.threads;
         data.info.wifi = inner.info.wifi.clone();

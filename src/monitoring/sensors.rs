@@ -19,14 +19,32 @@ fn scale_temperature(temp: f64) -> f64 {
     }
 }
 
-/// Sensor keys as the Go agent (gopsutil) reports them: lowercased with
-/// spaces as underscores, e.g. "coretemp_package_id_0", "nvme_composite".
-/// Without this the hub sees the Rust agent's sensors as different
-/// series from the Go agent's ("coretemp_Package id 0").
-fn normalize_sensor_key(chip: &str, label: &str) -> String {
-    format!("{chip}_{label}")
-        .to_ascii_lowercase()
-        .replace(' ', "_")
+/// Temperature keys exactly as the Go agent (gopsutil) reports them: the
+/// chip name as-is, plus "_" and the label lowercased with spaces as
+/// underscores when a label exists, e.g. "coretemp_package_id_0",
+/// "nvme_composite". An unlabeled sensor is just the chip name
+/// ("acpitz", not "acpitz_temp1"); duplicates are disambiguated by the
+/// caller with the global reading index, like Go. Without this the hub
+/// sees the Rust agent's sensors as different series from the Go agent's.
+fn temperature_key(chip: &str, label: &str) -> String {
+    let label = label.trim().to_lowercase().replace(' ', "_");
+    if label.is_empty() {
+        chip.trim().to_string()
+    } else {
+        format!("{}_{label}", chip.trim())
+    }
+}
+
+/// Fan keys exactly as the Go agent reports them: chip name plus "_" and
+/// the label as-is (no lowercasing or underscore conversion), or the
+/// fanN base name when there is no label, e.g. "nct6798_CPU Fan".
+fn fan_key(chip: &str, label: &str, base: &str) -> String {
+    let label = label.trim();
+    if label.is_empty() {
+        format!("{chip}_{base}")
+    } else {
+        format!("{chip}_{label}")
+    }
 }
 
 fn is_gpu_key(key: &str) -> bool {
@@ -51,10 +69,15 @@ fn read_trim(path: &Path) -> String {
 }
 
 fn sys_root() -> PathBuf {
-    match get_env("SYS_SENSORS") {
-        Some(v) if !v.is_empty() => PathBuf::from(v),
-        _ => PathBuf::from("/sys"),
+    // Go/gopsutil order: SYS_SENSORS override, then HOST_SYS, then /sys.
+    for var in ["SYS_SENSORS", "HOST_SYS"] {
+        if let Some(v) = get_env(var) {
+            if !v.is_empty() {
+                return PathBuf::from(v);
+            }
+        }
     }
+    PathBuf::from("/sys")
 }
 
 #[derive(Clone, Debug, Default)]
@@ -73,6 +96,19 @@ struct TempReading {
 }
 
 fn discover_temperatures(root: &Path) -> Vec<(String, PathBuf)> {
+    // gopsutil order: hwmon*/temp*_input, else hwmon*/device/temp*_input
+    // (CentOS intermediate device dir), else thermal zones (Raspberry Pi
+    // and other boards without hwmon), keyed by zone type as-is.
+    for device_subdir in [false, true] {
+        let readings = discover_hwmon_temperatures(root, device_subdir);
+        if !readings.is_empty() {
+            return readings;
+        }
+    }
+    discover_thermal_zones(root)
+}
+
+fn discover_hwmon_temperatures(root: &Path, device_subdir: bool) -> Vec<(String, PathBuf)> {
     let hwmon_dir = root.join("class/hwmon");
     let mut readings = Vec::new();
     let Ok(entries) = fs::read_dir(&hwmon_dir) else {
@@ -81,19 +117,12 @@ fn discover_temperatures(root: &Path) -> Vec<(String, PathBuf)> {
     let mut chips: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
     chips.sort();
     for chip_dir in chips {
-        let chip_name = {
-            let n = read_trim(&chip_dir.join("name"));
-            if n.is_empty() {
-                chip_dir
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .unwrap_or("")
-                    .to_string()
-            } else {
-                n
-            }
+        let sensor_dir = if device_subdir {
+            chip_dir.join("device")
+        } else {
+            chip_dir.clone()
         };
-        let Ok(files) = fs::read_dir(&chip_dir) else {
+        let Ok(files) = fs::read_dir(&sensor_dir) else {
             continue;
         };
         let mut inputs: Vec<PathBuf> = files
@@ -111,15 +140,41 @@ fn discover_temperatures(root: &Path) -> Vec<(String, PathBuf)> {
             let Some(fname) = input.file_name().and_then(|n| n.to_str()) else {
                 continue;
             };
-            let base = fname.trim_end_matches("_input");
-            let label = read_trim(&chip_dir.join(format!("{base}_label")));
-            let key = if !label.is_empty() {
-                normalize_sensor_key(&chip_name, &label)
-            } else {
-                normalize_sensor_key(&chip_name, base)
+            // gopsutil skips a sensor whose chip name file cannot be read.
+            let Ok(chip_name) = fs::read_to_string(sensor_dir.join("name")) else {
+                continue;
             };
-            readings.push((key, input));
+            let base = fname.trim_end_matches("_input");
+            let label = read_trim(&sensor_dir.join(format!("{base}_label")));
+            readings.push((temperature_key(&chip_name, &label), input));
         }
+    }
+    readings
+}
+
+fn discover_thermal_zones(root: &Path) -> Vec<(String, PathBuf)> {
+    let thermal_dir = root.join("class/thermal");
+    let mut readings = Vec::new();
+    let Ok(entries) = fs::read_dir(&thermal_dir) else {
+        return readings;
+    };
+    let mut zones: Vec<PathBuf> = entries
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .map(|n| n.starts_with("thermal_zone"))
+                .unwrap_or(false)
+        })
+        .collect();
+    zones.sort();
+    for zone in zones {
+        let zone_type = read_trim(&zone.join("type"));
+        if zone_type.is_empty() {
+            continue;
+        }
+        readings.push((zone_type, zone.join("temp")));
     }
     readings
 }
@@ -196,11 +251,7 @@ fn discover_fans(root: &Path) -> Vec<(String, String, PathBuf)> {
             };
             let base = fname.trim_end_matches("_input");
             let label = read_trim(&sensor_dir.join(format!("{base}_label")));
-            let key = if !label.is_empty() {
-                normalize_sensor_key(&chip_name, &label)
-            } else {
-                normalize_sensor_key(&chip_name, base)
-            };
+            let key = fan_key(&chip_name, &label, base);
             out.push((key, chip_name.clone(), input));
         }
     }
@@ -355,10 +406,9 @@ impl SensorCollector {
         Self {
             sensors_filter: NameFilter::parse(&sensors_env),
             skip_collection: sensors_set && sensors_env.is_empty(),
-            primary_sensor: get_env("PRIMARY_SENSOR")
-                .unwrap_or_default()
-                .to_ascii_lowercase()
-                .replace(' ', "_"),
+            // Exact match against the reported key, like Go: no
+            // normalization of the configured name.
+            primary_sensor: get_env("PRIMARY_SENSOR").unwrap_or_default(),
             skip_gpu: get_env("SKIP_GPU").map(|v| v == "true").unwrap_or(false),
             skip_fans: fan_set && fan_env.is_empty(),
             fan_filter: NameFilter::parse(&fan_env),
@@ -370,6 +420,10 @@ impl SensorCollector {
             }),
             discovery: std::sync::Mutex::new(None),
         }
+    }
+
+    pub fn primary_sensor(&self) -> &str {
+        &self.primary_sensor
     }
 
     fn discovery(
@@ -485,19 +539,59 @@ impl SensorCollector {
 
 #[cfg(test)]
 mod tests {
-    use super::{normalize_sensor_key, read_fans_from};
+    use super::{discover_temperatures, fan_key, read_fans_from, temperature_key};
 
     #[test]
-    fn sensor_keys_match_go_agent() {
+    fn temperature_keys_match_go_agent() {
         assert_eq!(
-            normalize_sensor_key("coretemp", "Package id 0"),
+            temperature_key("coretemp", "Package id 0"),
             "coretemp_package_id_0"
         );
-        assert_eq!(normalize_sensor_key("nvme", "Composite"), "nvme_composite");
-        assert_eq!(
-            normalize_sensor_key("coretemp", "Core 3"),
-            "coretemp_core_3"
-        );
+        assert_eq!(temperature_key("nvme", "Composite"), "nvme_composite");
+        assert_eq!(temperature_key("coretemp", "Core 3"), "coretemp_core_3");
+        // Unlabeled: chip name only, no _tempN suffix.
+        assert_eq!(temperature_key("acpitz", ""), "acpitz");
+        assert_eq!(temperature_key("iwlwifi_1", ""), "iwlwifi_1");
+        // Chip name case is preserved; only the label is lowercased.
+        assert_eq!(temperature_key("BAT0", "CPU Temp"), "BAT0_cpu_temp");
+        // Label whitespace-only counts as unlabeled.
+        assert_eq!(temperature_key("k10temp", "  "), "k10temp");
+    }
+
+    #[test]
+    fn fan_keys_match_go_agent() {
+        // Fan labels are kept as-is in Go: no lowercasing/underscores.
+        assert_eq!(fan_key("nct6798", "CPU Fan", "fan1"), "nct6798_CPU Fan");
+        assert_eq!(fan_key("nct6798", "", "fan2"), "nct6798_fan2");
+        assert_eq!(fan_key("thinkpad", "Fan", "fan1"), "thinkpad_Fan");
+    }
+
+    #[test]
+    fn thermal_zone_fallback_without_hwmon() {
+        let dir = std::env::temp_dir().join(format!("beszel-thermal-test-{}", std::process::id()));
+        let zone = dir.join("class/thermal/thermal_zone0");
+        std::fs::create_dir_all(&zone).unwrap();
+        std::fs::write(zone.join("type"), "cpu_thermal\n").unwrap();
+        std::fs::write(zone.join("temp"), "45000\n").unwrap();
+        let readings = discover_temperatures(&dir);
+        assert_eq!(readings.len(), 1);
+        assert_eq!(readings[0].0, "cpu_thermal");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn hwmon_device_subdir_fallback() {
+        let dir = std::env::temp_dir().join(format!("beszel-hwmon-test-{}", std::process::id()));
+        let device = dir.join("class/hwmon/hwmon0/device");
+        std::fs::create_dir_all(&device).unwrap();
+        std::fs::write(device.join("name"), "coretemp\n").unwrap();
+        std::fs::write(device.join("temp1_input"), "50000\n").unwrap();
+        std::fs::write(device.join("temp1_label"), "Package id 0\n").unwrap();
+        std::fs::write(device.join("temp2_input"), "48000\n").unwrap();
+        let readings = discover_temperatures(&dir);
+        let keys: Vec<&str> = readings.iter().map(|(k, _)| k.as_str()).collect();
+        assert_eq!(keys, vec!["coretemp_package_id_0", "coretemp"]);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
