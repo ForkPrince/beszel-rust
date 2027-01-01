@@ -3,7 +3,6 @@
 use crate::config::{http_client_builder, resolve_host};
 use crate::wire::{MonitorConfig, MonitorResult, MonitorSyncRequest};
 use ciborium::Value;
-use rand::Rng;
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU8, Ordering};
@@ -718,7 +717,9 @@ fn split_host_port(input: &str, default_port: u16) -> (String, u16) {
 }
 
 fn build_dns_query(target: &str, qtype: u16) -> Result<Vec<u8>, String> {
-    let id: u16 = rand::rng().random();
+    let mut id_bytes = [0u8; 2];
+    getrandom::fill(&mut id_bytes).map_err(|e| e.to_string())?;
+    let id = u16::from_ne_bytes(id_bytes);
     let mut out = Vec::with_capacity(64);
     out.extend_from_slice(&id.to_be_bytes());
     out.extend_from_slice(&0x0100u16.to_be_bytes()); // recursion desired
@@ -933,7 +934,8 @@ fn native_icmp_probe(
             }
         };
         let seq = ICMP_SEQUENCE.fetch_add(1, Ordering::Relaxed);
-        let token: [u8; 16] = rand::random();
+        let mut token = [0u8; 16];
+        getrandom::fill(&mut token).map_err(|e| e.to_string())?;
         let packet = build_echo_packet(is_v6, local_port, seq, &token);
         let start = Instant::now();
 
@@ -1800,7 +1802,12 @@ impl MonitorManager {
         };
         let interval_ms = interval.as_millis() as i64;
         let mut delay_ms = if interval_ms > 0 {
-            rand::rng().random_range(0..interval_ms)
+            let mut buf = [0u8; 8];
+            if getrandom::fill(&mut buf).is_ok() {
+                (u64::from_ne_bytes(buf) % interval_ms as u64) as i64
+            } else {
+                0
+            }
         } else {
             0
         };
