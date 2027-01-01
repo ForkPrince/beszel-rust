@@ -10,7 +10,9 @@ COPY dist/beszel-agent-linux-${TARGETARCH} /beszel-agent
 RUN chmod +x /beszel-agent
 
 # smartctl/zpool/zfs plus their runtime libraries, copied into the
-# distroless rootfs the same way upstream's slim image does it.
+# distroless rootfs the same way upstream's slim image does it. Libraries
+# go under /usr/lib: distroless debian13 is usr-merged (/lib is a symlink),
+# so copying /lib/... onto it fails.
 FROM debian:trixie-slim AS tools
 RUN sed -i 's/Components: main/Components: main contrib/' /etc/apt/sources.list.d/debian.sources \
     && apt-get update \
@@ -27,13 +29,15 @@ RUN set -eux; \
     for bin in /usr/sbin/smartctl /usr/sbin/zpool /usr/sbin/zfs; do \
       cp "$bin" "/out$bin"; \
       ldd "$bin" | awk '{print $3}' | grep '^/' | while read -r lib; do \
-        mkdir -p "/out$(dirname "$lib")"; \
-        cp "$lib" "/out$lib"; \
+        dest="/out/usr${lib#/usr}"; \
+        mkdir -p "$(dirname "$dest")"; \
+        cp "$lib" "$dest"; \
       done; \
       interp="$(ldd "$bin" | awk '/ld-linux/ {print $1}')"; \
       if [ -n "$interp" ] && [ -e "$interp" ]; then \
-        mkdir -p "/out$(dirname "$interp")"; \
-        cp "$interp" "/out$interp"; \
+        dest="/out/usr${interp#/usr}"; \
+        mkdir -p "$(dirname "$dest")"; \
+        cp "$interp" "$dest"; \
       fi; \
     done
 
