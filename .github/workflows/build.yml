@@ -62,6 +62,22 @@ jobs:
             target: riscv64gc-unknown-linux-musl
             artifact: beszel-agent-linux-riscv64
             zigbuild: true
+          - os: ubuntu-latest
+            target: arm-unknown-linux-musleabihf
+            artifact: beszel-agent-linux-arm6
+            zigbuild: true
+          - os: ubuntu-latest
+            target: armv5te-unknown-linux-musleabi
+            artifact: beszel-agent-linux-arm5
+            zigbuild: true
+          - os: ubuntu-latest
+            target: powerpc64le-unknown-linux-musl
+            artifact: beszel-agent-linux-ppc64le
+            zigbuild: true
+          - os: ubuntu-latest
+            target: i686-unknown-linux-musl
+            artifact: beszel-agent-linux-386
+            zigbuild: true
           - os: windows-latest
             target: x86_64-pc-windows-msvc
             artifact: beszel-agent-windows-amd64.exe
@@ -69,6 +85,10 @@ jobs:
           - os: windows-latest
             target: aarch64-pc-windows-msvc
             artifact: beszel-agent-windows-arm64.exe
+            zigbuild: false
+          - os: windows-latest
+            target: i686-pc-windows-msvc
+            artifact: beszel-agent-windows-386.exe
             zigbuild: false
           - os: macos-latest
             target: aarch64-apple-darwin
@@ -173,7 +193,7 @@ jobs:
         uses: docker/build-push-action@v6
         with:
           context: .
-          platforms: linux/amd64,linux/arm64
+          platforms: linux/amd64,linux/arm64,linux/arm/v7,linux/386,linux/ppc64le
           push: true
           tags: |
             ${{ env.REGISTRY }}/${{ steps.lowercase.outputs.repo }}:latest

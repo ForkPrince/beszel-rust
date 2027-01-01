@@ -111,10 +111,17 @@ detect_arch() {
   armv7l | armv7*)
     [ "$(detect_os)" = "linux" ] || fail "Unsupported architecture for macOS: ${BESZEL_AGENT_ARCH:-$(uname -m)}. Published builds: amd64, arm64."
     echo "arm" ;;
-  riscv64)
+  riscv64 | armv6l | armv6* | armv5* | ppc64le | i686 | i386)
     [ "$(detect_os)" = "linux" ] || fail "Unsupported architecture for macOS: ${BESZEL_AGENT_ARCH:-$(uname -m)}. Published builds: amd64, arm64."
-    echo "riscv64" ;;
-  *) fail "Unsupported architecture: ${BESZEL_AGENT_ARCH:-$(uname -m)}. Published builds: amd64, arm64, arm (armv7, Linux), riscv64 (Linux)." ;;
+    case "${BESZEL_AGENT_ARCH:-$(uname -m)}" in
+    riscv64) echo "riscv64" ;;
+    armv6l | armv6*) echo "arm6" ;;
+    armv5*) echo "arm5" ;;
+    ppc64le) echo "ppc64le" ;;
+    *) echo "386" ;;
+    esac
+    ;;
+  *) fail "Unsupported architecture: ${BESZEL_AGENT_ARCH:-$(uname -m)}. Published builds: amd64, arm64, arm (armv7, Linux), arm6, arm5, riscv64, ppc64le, 386 (Linux)." ;;
   esac
 }
 

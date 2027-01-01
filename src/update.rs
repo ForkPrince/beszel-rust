@@ -20,10 +20,19 @@ pub fn asset_name() -> Option<&'static str> {
     match (std::env::consts::OS, std::env::consts::ARCH) {
         ("linux", "x86_64") => Some("beszel-agent-linux-amd64"),
         ("linux", "aarch64") => Some("beszel-agent-linux-arm64"),
-        ("linux", "arm") => Some("beszel-agent-linux-arm"),
+        ("linux", "arm") if cfg!(target_feature = "v7") => {
+            Some("beszel-agent-linux-arm")
+        }
+        ("linux", "arm") if cfg!(target_feature = "v6") => {
+            Some("beszel-agent-linux-arm6")
+        }
+        ("linux", "arm") => Some("beszel-agent-linux-arm5"),
+        ("linux", "powerpc64") => Some("beszel-agent-linux-ppc64le"),
+        ("linux", "x86") => Some("beszel-agent-linux-386"),
         ("linux", "riscv64") => Some("beszel-agent-linux-riscv64"),
         ("windows", "x86_64") => Some("beszel-agent-windows-amd64.exe"),
         ("windows", "aarch64") => Some("beszel-agent-windows-arm64.exe"),
+        ("windows", "x86") => Some("beszel-agent-windows-386.exe"),
         ("macos", "aarch64") => Some("beszel-agent-darwin-arm64"),
         ("macos", "x86_64") => Some("beszel-agent-darwin-amd64"),
         _ => None,
