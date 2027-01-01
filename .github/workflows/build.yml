@@ -186,7 +186,7 @@ jobs:
           done
 
   docker:
-    needs: test
+    needs: build
     if: github.event_name != 'pull_request'
     runs-on: ubuntu-latest
     permissions:
@@ -194,6 +194,10 @@ jobs:
       packages: write
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
       - name: Extract Name
         id: lowercase
         run: echo "repo=$(echo ${{ github.repository }} | tr '[:upper:]' '[:lower:]')" >> "$GITHUB_OUTPUT"
@@ -208,7 +212,7 @@ jobs:
         uses: docker/build-push-action@v6
         with:
           context: .
-          platforms: linux/amd64,linux/arm64,linux/arm/v7,linux/386,linux/ppc64le
+          platforms: linux/amd64,linux/arm64,linux/arm/v7,linux/arm/v5,linux/386,linux/ppc64le,linux/riscv64
           push: true
           tags: |
             ${{ env.REGISTRY }}/${{ steps.lowercase.outputs.repo }}:latest
@@ -218,7 +222,7 @@ jobs:
   # distroless slim variant. Published under the repository's GHCR namespace
   # as <repo>/nvidia.
   docker-nvidia:
-    needs: test
+    needs: build
     if: github.event_name != 'pull_request'
     runs-on: ubuntu-latest
     permissions:
@@ -236,6 +240,10 @@ jobs:
             sha_tag: slim-${{ github.sha }}
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
       - name: Extract Name
         id: lowercase
         run: echo "repo=$(echo ${{ github.repository }} | tr '[:upper:]' '[:lower:]')" >> "$GITHUB_OUTPUT"
