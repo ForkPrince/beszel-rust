@@ -719,11 +719,11 @@ fn build_tls_config() -> Result<Arc<rustls::ClientConfig>, String> {
     if let Some(ca_cert_file) = get_env("CA_CERT_FILE").filter(|v| !v.is_empty()) {
         let pem = std::fs::read(&ca_cert_file)
             .map_err(|e| format!("read CA_CERT_FILE {ca_cert_file:?}: {e}"))?;
-        let mut reader = std::io::BufReader::new(&pem[..]);
         let mut added = 0usize;
         // Go AppendCertsFromPEM skips garbage/bad blocks and succeeds
         // if at least one certificate was added.
-        for cert in rustls_pemfile::certs(&mut reader).flatten() {
+        use rustls::pki_types::pem::PemObject;
+        for cert in rustls::pki_types::CertificateDer::pem_slice_iter(&pem).flatten() {
             if roots.add(cert).is_ok() {
                 added += 1;
             }

@@ -88,8 +88,8 @@ fn docker_tls_config() -> std::sync::Arc<rustls::ClientConfig> {
             }
             if let Some(path) = get_env("CA_CERT_FILE").filter(|v| !v.is_empty()) {
                 if let Ok(pem) = std::fs::read(&path) {
-                    let mut reader = std::io::BufReader::new(&pem[..]);
-                    for cert in rustls_pemfile::certs(&mut reader).flatten() {
+                    use rustls::pki_types::pem::PemObject;
+                    for cert in rustls::pki_types::CertificateDer::pem_slice_iter(&pem).flatten() {
                         let _ = roots.add(cert);
                     }
                 }
