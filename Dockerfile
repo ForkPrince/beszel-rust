@@ -4,7 +4,7 @@
 # put the release binaries there first (beszel-agent-linux-<arch>).
 
 # Pick the release binary for this platform (arm/v7 -> arm, arm/v5 -> arm5).
-FROM alpine:3.22 AS picker
+FROM --platform=$BUILDPLATFORM alpine:3.22 AS picker
 ARG TARGETARCH
 ARG TARGETVARIANT
 COPY dist/ /dist/

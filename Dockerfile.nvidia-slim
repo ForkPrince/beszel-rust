@@ -4,7 +4,7 @@
 # nvidia-smi/libnvidia-ml are mounted in by the NVIDIA Container Toolkit.
 # Binary: CI release build in dist/, as in the main Dockerfile.
 
-FROM alpine:3.22 AS picker
+FROM --platform=$BUILDPLATFORM alpine:3.22 AS picker
 ARG TARGETARCH
 COPY dist/beszel-agent-linux-${TARGETARCH} /beszel-agent
 RUN chmod +x /beszel-agent
