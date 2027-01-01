@@ -168,7 +168,22 @@ jobs:
               --notes "Rolling build from the main branch."
           gh release edit latest --prerelease=false
           (cd dist && sha256sum beszel-agent-* > checksums.txt)
-          gh release upload latest dist/* --clobber
+          # Upload one asset at a time with retries: the release
+          # assets API intermittently returns HTTP 500, and a single
+          # failed asset otherwise fails the whole publish.
+          for f in dist/*; do
+            for attempt in 1 2 3 4 5; do
+              if gh release upload latest "$f" --clobber; then
+                break
+              fi
+              if [ "$attempt" = 5 ]; then
+                echo "Failed to upload $f after 5 attempts" >&2
+                exit 1
+              fi
+              echo "Upload of $f failed (attempt $attempt), retrying..."
+              sleep $((attempt * 10))
+            done
+          done
 
   docker:
     needs: test
